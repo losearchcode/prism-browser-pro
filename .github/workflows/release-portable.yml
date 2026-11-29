@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag / version (e.g. v0.7.5-pro.1)"
+        description: "Release tag / version (e.g. v0.7.5.1)"
         required: true
       notes:
         description: "Release notes shown in app update banner"
@@ -51,6 +51,14 @@ jobs:
           $env:CGO_ENABLED = "0"
           go build -tags "with_quic,with_utls,with_wireguard" -ldflags="-s -w" -o bin\mz-net-gateway.exe .\cmd\gateway
 
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.release_tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          "PRISM_APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "PRISM_RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Build fury-agent & fury-desktop (Release)
         run: |
           cargo build --release -p fury-agent
@@ -62,8 +70,8 @@ jobs:
         id: pkg
         shell: pwsh
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.release_tag }}" } else { "${{ github.ref_name }}" }
-          $ver = $tag.TrimStart("v")
+          $tag = $env:PRISM_RELEASE_TAG
+          $ver = $env:PRISM_APP_VERSION
           $notes = "${{ github.event.inputs.notes }}"
           if ([string]::IsNullOrWhiteSpace($notes)) {
             $notes = "Prism Browser Pro $tag portable Windows build"

@@ -628,3 +628,23 @@
   ```powershell
   git reset --hard checkpoint/21-upstream-v075-and-portable-updater
   ```
+
+---
+
+## Entry #26 — 2026-11-29 19:21 (+08:00) | 切换四段式版本号（`v0.7.5.1`）并打通编译期版本注入
+
+- **操作内容**：
+  1. **四段式版本规范与编译期注入**（`desktop/src-tauri/src/{update.rs, commands.rs}`）：
+     - 前三位严格对齐已同步的上游 Fury 版本（`0.7.5`），第四位作为本分支修订序号（如 `0.7.5.1`、`0.7.5.2`）。
+     - 新增 `update::current_version()` 并同步接入 `commands::shell_state`，编译时若传入 `PRISM_APP_VERSION` 则以该版本号为准（保留 `agent.rs` 与 `fury-agent` 的 `0.7.5` 握手比对不变），消除更新后界面版本号仍显示三段式导致重复弹出更新提示的问题。
+     - 新增单元测试 `four_part_version_comparison_tracks_upstream_plus_local_revision`。
+  2. **CI、打包脚本与 README 对齐**（`.github/workflows/release-portable.yml`、`scripts/build-portable-release.ps1`、`README.md`、`README.zh-CN.md`）：
+     - CI 与本地便携包脚本在编译桌面端前自动导出 `PRISM_APP_VERSION`，并随代码一并推送新标签 `v0.7.5.1` 至 `prism` 触发首版正式四段式 Release 构建。
+- **验证结果**：
+  - `cargo test -p fury-desktop` 全部通过（含四段式版本比较测试）。
+- **Git Commit / Tag**：
+  - 公开仓库发布 Tag：`v0.7.5.1`（remote `prism`）
+- **回退命令**：
+  ```powershell
+  git reset --hard checkpoint/22-prism-public-release-ready
+  ```

@@ -49,7 +49,7 @@ desktop (Tauri / React) ──IPC──▶ fury-agent (Rust) ──启动──�
 3. 运行 `fury-desktop.exe`。
 4. 在 **多内核中心** 安装 Chromium 或 Camoufox 内核（自动存入当前目录 `kernels/`），在 **订阅池 / 网关** 或 **代理** 中配好出口即可创建并启动环境。
 
-后续版本可在软件内 **设置 → 关于** 直接点击检查并原地更新。
+后续版本可在软件内 **设置 → 关于** 直接点击检查并原地更新。版本号采用四段式（`v<Fury版本>.<自研修订>`，例如 `v0.7.5.1`），前三位与已同步的上游 Fury 基线保持一致。
 
 ## 本地从源码构建（Windows）
 
@@ -80,7 +80,7 @@ Pop-Location
 如需一键打包本地便携更新包与清单文件：
 
 ```powershell
-.\scripts\build-portable-release.ps1 -Version "0.7.5-pro.1" -Repo "losearchcode/prism-browser-pro"
+.\scripts\build-portable-release.ps1 -Version "0.7.5.1" -Repo "losearchcode/prism-browser-pro"
 ```
 
 ## 运行测试

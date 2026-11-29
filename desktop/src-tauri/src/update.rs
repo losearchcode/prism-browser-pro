@@ -108,8 +108,22 @@ fn set_stage(stage: &'static str) {
     }
 }
 
+pub fn current_version() -> &'static str {
+    match option_env!("PRISM_APP_VERSION") {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                trimmed
+            }
+        }
+        None => env!("CARGO_PKG_VERSION"),
+    }
+}
+
 fn current() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    current_version()
 }
 
 fn platform_key() -> &'static str {
@@ -947,6 +961,16 @@ mod tests {
         assert!(!newer("0.7.5-pro.1", "0.7.5-pro.2"));
         assert!(!newer("0.7.5", "0.7.5-pro.1"));
         assert!(newer("0.7.6", "0.7.5-pro.9"));
+    }
+
+    #[test]
+    fn four_part_version_comparison_tracks_upstream_plus_local_revision() {
+        assert!(newer("0.7.5.1", "0.7.5"));
+        assert!(newer("0.7.5.2", "0.7.5.1"));
+        assert!(newer("0.7.5.10", "0.7.5.2"));
+        assert!(newer("0.7.6.1", "0.7.5.99"));
+        assert!(!newer("v0.7.5.1", "0.7.5.1"));
+        assert!(!newer("0.7.5", "0.7.5.1"));
     }
 
     #[test]

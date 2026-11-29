@@ -31,6 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 
 $ReleaseTag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
+$env:PRISM_APP_VERSION = $Version.TrimStart("v")
 
 if (-not [string]::IsNullOrWhiteSpace($Repo)) {
     $env:PRISM_UPDATE_REPO = $Repo.Trim()

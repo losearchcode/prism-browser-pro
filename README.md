@@ -49,7 +49,7 @@ desktop (Tauri / React) ──IPC──▶ fury-agent (Rust) ──spawn──�
 3. Run `fury-desktop.exe`.
 4. Open **Kernel Manager** to install a Chromium or Camoufox kernel (stored in `<app_dir>\kernels`), configure a proxy or subscription in **Subscriptions / Gateway**, and launch a profile.
 
-In-app updates can be triggered from **Settings -> About**.
+In-app updates can be triggered from **Settings -> About**. Releases use a 4-part version (`v<upstream-fury>.<rev>`, e.g. `v0.7.5.1`) so the first three segments always match the synced Fury baseline.
 
 ## Build from Source (Windows)
 
@@ -80,7 +80,7 @@ Outputs are placed in `target\release\` (`fury-desktop.exe`, `fury-agent.exe`, p
 To package a portable release zip and `latest-portable.json` locally:
 
 ```powershell
-.\scripts\build-portable-release.ps1 -Version "0.7.5-pro.1" -Repo "losearchcode/prism-browser-pro"
+.\scripts\build-portable-release.ps1 -Version "0.7.5.1" -Repo "losearchcode/prism-browser-pro"
 ```
 
 ## Testing

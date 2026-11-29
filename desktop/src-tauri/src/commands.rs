@@ -588,7 +588,7 @@ pub async fn shell_state(state: State<'_, AppState>) -> Result<Shell, ApiErr> {
         core_problem,
         core_outdated,
         core_stale,
-        version: env!("CARGO_PKG_VERSION"),
+        version: crate::update::current_version(),
         org_key_ready,
         last_email,
         last_server,
