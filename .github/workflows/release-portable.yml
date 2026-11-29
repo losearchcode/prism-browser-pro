@@ -1,0 +1,103 @@
+name: Release Portable Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag / version (e.g. v0.7.5-pro.1)"
+        required: true
+      notes:
+        description: "Release notes shown in app update banner"
+        required: false
+        default: "Portable update build"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+    env:
+      PRISM_UPDATE_REPO: ${{ github.repository }}
+      PRISM_UPDATER_PUBKEY: ${{ secrets.PORTABLE_UPDATER_PUBKEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/net-gateway/go.mod
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install desktop JS dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build mz-net-gateway (Go)
+        working-directory: services/net-gateway
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          $env:CGO_ENABLED = "0"
+          go build -tags "with_quic,with_utls,with_wireguard" -ldflags="-s -w" -o bin\mz-net-gateway.exe .\cmd\gateway
+
+      - name: Build fury-agent & fury-desktop (Release)
+        run: |
+          cargo build --release -p fury-agent
+          Push-Location desktop
+          npx tauri build --no-bundle
+          Pop-Location
+
+      - name: Package portable zip and latest-portable.json
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.release_tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          $notes = "${{ github.event.inputs.notes }}"
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "Prism Browser Pro $tag portable Windows build"
+          }
+          New-Item -ItemType Directory -Force -Path dist-release\stage | Out-Null
+          Copy-Item target\release\fury-desktop.exe dist-release\stage\
+          Copy-Item target\release\fury-agent.exe dist-release\stage\
+          Copy-Item services\net-gateway\bin\mz-net-gateway.exe dist-release\stage\
+          $zipName = "prism-browser-pro-$ver-windows-x64-portable.zip"
+          $zipPath = "dist-release\$zipName"
+          Compress-Archive -Path dist-release\stage\* -DestinationPath $zipPath -CompressionLevel Optimal
+          $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            version = $ver
+            upstream_baseline = "0.7.5"
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            release_url = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            notes = $notes
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url = "https://github.com/${{ github.repository }}/releases/download/$tag/$zipName"
+                sha256 = $sha
+                signature = $null
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path dist-release\latest-portable.json -Encoding UTF8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          files: |
+            ${{ steps.pkg.outputs.zip }}
+            dist-release/latest-portable.json

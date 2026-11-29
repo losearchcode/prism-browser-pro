@@ -1,0 +1,1153 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Client-level proxy routing, OS system proxy detection, IP query channel
+//! configuration, and embedded sing-box auto-start preferences.
+//!
+//! Deliberately separate from per-profile isolation routing:
+//! - Business browser profiles always go through their dedicated `relay` / `sing-box`
+//!   endpoint and never inherit host proxy environment variables.
+//! - The desktop client itself (server sync, update checks, kernel/core/GeoDB
+//!   downloads, airport subscription fetches, and non-proxied IP lookups) honors
+//!   [`ClientNetworkSettings`], defaulting to `"system"` proxy so users in
+//!   mainland China or behind corporate proxies work out of the box.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+fn default_network_mode() -> String {
+    "system".to_string()
+}
+
+fn default_proxy_kind() -> String {
+    "http".to_string()
+}
+
+fn default_ip_channel() -> String {
+    "auto".to_string()
+}
+
+fn default_yes() -> bool {
+    true
+}
+
+fn default_bypass_domains() -> Vec<String> {
+    vec!["localhost".to_string(), "127.0.0.1".to_string()]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientNetworkSettings {
+    /// `"system"` (default) | `"direct"` | `"custom"`
+    #[serde(default = "default_network_mode")]
+    pub network_mode: String,
+    /// Force HTTP/1.1 instead of HTTP/2 negotiation when system proxies misbehave.
+    #[serde(default)]
+    pub compat_mode: bool,
+    /// `"http"` | `"https"` | `"socks5"`
+    #[serde(default = "default_proxy_kind")]
+    pub custom_proxy_kind: String,
+    #[serde(default)]
+    pub custom_proxy_host: String,
+    #[serde(default)]
+    pub custom_proxy_port: u16,
+    #[serde(default)]
+    pub custom_proxy_username: String,
+    #[serde(default)]
+    pub custom_proxy_password: String,
+    /// Auto-probe proxy exit IP when opening/selecting proxies in ProfileDialog.
+    #[serde(default = "default_yes")]
+    pub auto_check_proxy_ip: bool,
+    /// `"auto"` | `"ipwho"` | `"ipinfo"` | `"ipapi"` | `"ipapico"` | `"custom"`
+    #[serde(default = "default_ip_channel")]
+    pub ip_check_channel: String,
+    #[serde(default)]
+    pub ip_check_custom_url: String,
+    /// Domains / patterns exempted from the client proxy (always local direct).
+    #[serde(default = "default_bypass_domains")]
+    pub bypass_domains: Vec<String>,
+    /// Start embedded `mz-net-gateway` (sing-box) automatically when agent/UI launches.
+    #[serde(default = "default_yes")]
+    pub gateway_auto_start: bool,
+}
+
+impl Default for ClientNetworkSettings {
+    fn default() -> Self {
+        Self {
+            network_mode: default_network_mode(),
+            compat_mode: false,
+            custom_proxy_kind: default_proxy_kind(),
+            custom_proxy_host: String::new(),
+            custom_proxy_port: 0,
+            custom_proxy_username: String::new(),
+            custom_proxy_password: String::new(),
+            auto_check_proxy_ip: true,
+            ip_check_channel: default_ip_channel(),
+            ip_check_custom_url: String::new(),
+            bypass_domains: default_bypass_domains(),
+            gateway_auto_start: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemProxyInfo {
+    pub enabled: bool,
+    pub source: String,
+    pub proxy_url: Option<String>,
+    pub raw_server: Option<String>,
+    pub bypass_list: Vec<String>,
+    pub reachable: Option<bool>,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalNetworkCheckResult {
+    pub ok: bool,
+    pub mode: String,
+    pub proxy_used: Option<String>,
+    pub channel: String,
+    pub ip: Option<String>,
+    pub country: Option<String>,
+    pub country_code: Option<String>,
+    pub city: Option<String>,
+    pub timezone: Option<String>,
+    pub org: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyNetworkCheckResult {
+    pub ok: bool,
+    pub mode: String,
+    pub proxy_used: Option<String>,
+    pub source: Option<String>,
+    pub reachable: Option<bool>,
+    pub tcp_latency_ms: Option<u64>,
+    pub channel: String,
+    pub ip: Option<String>,
+    pub country: Option<String>,
+    pub country_code: Option<String>,
+    pub city: Option<String>,
+    pub timezone: Option<String>,
+    pub org: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+    pub system_proxy: Option<SystemProxyInfo>,
+}
+
+static SETTINGS_CACHE: OnceLock<RwLock<Option<(PathBuf, ClientNetworkSettings)>>> = OnceLock::new();
+
+fn cache() -> &'static RwLock<Option<(PathBuf, ClientNetworkSettings)>> {
+    SETTINGS_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn load() -> ClientNetworkSettings {
+    let path = crate::paths::client_network_file();
+    match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ClientNetworkSettings>(&raw).ok())
+    {
+        Some(mut s) => {
+            normalize_in_place(&mut s);
+            s
+        }
+        None => ClientNetworkSettings::default(),
+    }
+}
+
+pub fn current() -> ClientNetworkSettings {
+    let path = crate::paths::client_network_file();
+    {
+        let guard = cache().read().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_path, cached)) = guard.as_ref() {
+            if cached_path == &path {
+                return cached.clone();
+            }
+        }
+    }
+    let loaded = load();
+    {
+        let mut guard = cache().write().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((path, loaded.clone()));
+    }
+    loaded
+}
+
+fn normalize_in_place(s: &mut ClientNetworkSettings) {
+    s.network_mode = match s.network_mode.trim().to_ascii_lowercase().as_str() {
+        "direct" => "direct".to_string(),
+        "custom" => "custom".to_string(),
+        _ => "system".to_string(),
+    };
+    s.custom_proxy_kind = match s.custom_proxy_kind.trim().to_ascii_lowercase().as_str() {
+        "https" => "https".to_string(),
+        "socks5" | "socks" | "socks5h" => "socks5".to_string(),
+        _ => "http".to_string(),
+    };
+    s.custom_proxy_host = s.custom_proxy_host.trim().to_string();
+    s.custom_proxy_username = s.custom_proxy_username.trim().to_string();
+    s.ip_check_channel = match s.ip_check_channel.trim().to_ascii_lowercase().as_str() {
+        "ipwho" | "ipwho.is" => "ipwho".to_string(),
+        "ipinfo" | "ipinfo.io" => "ipinfo".to_string(),
+        "ipapi" | "ip-api" => "ipapi".to_string(),
+        "ipapico" | "ipapi.co" => "ipapico".to_string(),
+        "custom" => "custom".to_string(),
+        _ => "auto".to_string(),
+    };
+    s.ip_check_custom_url = s.ip_check_custom_url.trim().to_string();
+
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::with_capacity(s.bypass_domains.len());
+    for raw in &s.bypass_domains {
+        for part in raw.split(|c| c == ',' || c == ';' || c == '\n' || c == '\r') {
+            let item = part.trim().to_string();
+            if item.is_empty() {
+                continue;
+            }
+            let key = item.to_ascii_lowercase();
+            if seen.insert(key) {
+                cleaned.push(item);
+            }
+        }
+    }
+    s.bypass_domains = cleaned;
+}
+
+pub fn save(input: &ClientNetworkSettings) -> Result<ClientNetworkSettings> {
+    let mut s = input.clone();
+    normalize_in_place(&mut s);
+
+    if s.network_mode == "custom" {
+        if s.custom_proxy_host.is_empty() {
+            bail!("自定义代理模式下请填写代理服务器地址");
+        }
+        if s.custom_proxy_port == 0 {
+            bail!("自定义代理模式下请填写有效的代理端口 (1-65535)");
+        }
+    } else if !s.custom_proxy_host.is_empty() && s.custom_proxy_port == 0 {
+        bail!("自定义代理端口无效 (1-65535)");
+    }
+
+    if s.ip_check_channel == "custom" {
+        let u = s.ip_check_custom_url.as_str();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            bail!("自定义 IP 查询接口必须以 http:// 或 https:// 开头");
+        }
+    }
+
+    let path = crate::paths::client_network_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&s)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("rename {}", path.display()))?;
+
+    let mut guard = cache().write().unwrap_or_else(|p| p.into_inner());
+    *guard = Some((path, s.clone()));
+    Ok(s)
+}
+
+pub fn resolve_ip_check_endpoints(s: &ClientNetworkSettings) -> Vec<String> {
+    const IPAPI_URL: &str = "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,isp,org,as,query";
+    match s.ip_check_channel.as_str() {
+        "ipwho" => vec!["https://ipwho.is/".to_string()],
+        "ipinfo" => vec!["https://ipinfo.io/json".to_string()],
+        "ipapi" => vec![IPAPI_URL.to_string()],
+        "ipapico" => vec!["https://ipapi.co/json/".to_string()],
+        "custom" => {
+            if s.ip_check_custom_url.starts_with("http://")
+                || s.ip_check_custom_url.starts_with("https://")
+            {
+                vec![s.ip_check_custom_url.clone()]
+            } else {
+                vec!["https://ipwho.is/".to_string()]
+            }
+        }
+        _ => vec![
+            "https://ipwho.is/".to_string(),
+            "https://ipinfo.io/json".to_string(),
+            IPAPI_URL.to_string(),
+        ],
+    }
+}
+
+pub fn primary_probe_url(s: &ClientNetworkSettings) -> String {
+    resolve_ip_check_endpoints(s)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "https://ipwho.is/".to_string())
+}
+
+/// Parses Windows Registry `ProxyServer` strings into a canonical proxy URL.
+///
+/// Accepts bare `"127.0.0.1:7890"`, explicit scheme `"socks5://127.0.0.1:7891"`,
+/// or per-protocol lists `"http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"`.
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut http_ep: Option<&str> = None;
+        let mut https_ep: Option<&str> = None;
+        let mut socks_ep: Option<&str> = None;
+        for part in trimmed.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some((proto, addr)) = part.split_once('=') {
+                let addr = addr.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                match proto.trim().to_ascii_lowercase().as_str() {
+                    "https" => https_ep = Some(addr),
+                    "http" => http_ep = Some(addr),
+                    "socks" | "socks5" => socks_ep = Some(addr),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(a) = https_ep.or(http_ep) {
+            return Some(if a.contains("://") {
+                a.to_string()
+            } else {
+                format!("http://{a}")
+            });
+        }
+        if let Some(a) = socks_ep {
+            return Some(if a.contains("://") {
+                a.to_string()
+            } else {
+                format!("socks5h://{a}")
+            });
+        }
+        return None;
+    }
+
+    if trimmed.contains("://") {
+        if let Some(rest) = trimmed.strip_prefix("socks5://") {
+            return Some(format!("socks5h://{rest}"));
+        }
+        if let Some(rest) = trimmed.strip_prefix("socks://") {
+            return Some(format!("socks5h://{rest}"));
+        }
+        return Some(trimmed.to_string());
+    }
+    Some(format!("http://{trimmed}"))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_windows_registry_proxy() -> Option<(bool, Option<String>, Vec<String>)> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    unsafe fn query_dword(hkey: HKEY, name: &str) -> Option<u32> {
+        let wname = to_wide(name);
+        let mut kind = 0u32;
+        let mut data = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut len,
+        );
+        if rc == ERROR_SUCCESS && kind == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn query_string(hkey: HKEY, name: &str) -> Option<String> {
+        let wname = to_wide(name);
+        let mut kind = 0u32;
+        let mut len = 0u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if rc != ERROR_SUCCESS || len == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * 2) as u32;
+        let rc2 = RegQueryValueExW(
+            hkey,
+            wname.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut actual_len,
+        );
+        if rc2 != ERROR_SUCCESS {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]).trim().to_string())
+    }
+
+    unsafe {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let enable = query_dword(hkey, "ProxyEnable").unwrap_or(0) != 0;
+        let server = query_string(hkey, "ProxyServer").filter(|s| !s.is_empty());
+        let override_raw = query_string(hkey, "ProxyOverride").unwrap_or_default();
+        let _ = RegCloseKey(hkey);
+
+        let bypass_list = override_raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Some((enable, server, bypass_list))
+    }
+}
+
+pub fn detect_system_proxy() -> SystemProxyInfo {
+    #[cfg(windows)]
+    if let Some((enabled, raw_server, bypass_list)) = read_windows_registry_proxy() {
+        if enabled {
+            if let Some(raw) = raw_server.clone() {
+                if let Some(url) = parse_windows_proxy_server(&raw) {
+                    return SystemProxyInfo {
+                        enabled: true,
+                        source: "windows_registry".to_string(),
+                        proxy_url: Some(url),
+                        raw_server: Some(raw),
+                        bypass_list,
+                        reachable: None,
+                        latency_ms: None,
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(url) = parse_windows_proxy_server(&val) {
+                let no_proxy = std::env::var("NO_PROXY")
+                    .or_else(|_| std::env::var("no_proxy"))
+                    .unwrap_or_default();
+                let bypass_list = no_proxy
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                return SystemProxyInfo {
+                    enabled: true,
+                    source: format!("env:{var}"),
+                    proxy_url: Some(url),
+                    raw_server: Some(val),
+                    bypass_list,
+                    reachable: None,
+                    latency_ms: None,
+                    error: None,
+                };
+            }
+        }
+    }
+
+    SystemProxyInfo {
+        enabled: false,
+        source: if cfg!(windows) {
+            "windows_registry".to_string()
+        } else {
+            "env".to_string()
+        },
+        proxy_url: None,
+        raw_server: None,
+        bypass_list: Vec::new(),
+        reachable: None,
+        latency_ms: None,
+        error: None,
+    }
+}
+
+pub async fn check_system_proxy() -> SystemProxyInfo {
+    let mut info = detect_system_proxy();
+    let Some(proxy_url) = info.proxy_url.clone() else {
+        return info;
+    };
+    let parsed = match reqwest::Url::parse(&proxy_url) {
+        Ok(u) => u,
+        Err(e) => {
+            info.reachable = Some(false);
+            info.error = Some(format!("系统代理地址解析失败: {e}"));
+            return info;
+        }
+    };
+    let Some(host) = parsed.host_str().map(ToString::to_string) else {
+        info.reachable = Some(false);
+        info.error = Some("系统代理缺少主机名".to_string());
+        return info;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(8080);
+
+    let start = Instant::now();
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => {
+            info.reachable = Some(true);
+            info.latency_ms = Some(start.elapsed().as_millis() as u64);
+        }
+        Ok(Err(e)) => {
+            info.reachable = Some(false);
+            info.error = Some(format!("代理端口 {host}:{port} 无法连接: {e}"));
+        }
+        Err(_) => {
+            info.reachable = Some(false);
+            info.error = Some(format!("连接代理端口 {host}:{port} 超时"));
+        }
+    }
+    info
+}
+
+pub fn domain_matches_bypass(host: &str, patterns: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" {
+        return true;
+    }
+    for raw in patterns {
+        let p = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "<local>" {
+            if !h.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        if let Some(prefix) = p.strip_suffix('*') {
+            if h.starts_with(prefix) {
+                return true;
+            }
+            continue;
+        }
+        let suffix = p.trim_start_matches('*').trim_start_matches('.');
+        if !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}"))) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn effective_proxy_url(s: &ClientNetworkSettings) -> Option<String> {
+    match s.network_mode.as_str() {
+        "direct" => None,
+        "custom" => {
+            let host = s.custom_proxy_host.trim();
+            if host.is_empty() || s.custom_proxy_port == 0 {
+                return None;
+            }
+            let scheme = match s.custom_proxy_kind.as_str() {
+                "https" => "https",
+                "socks5" => "socks5h",
+                _ => "http",
+            };
+            let host_fmt = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            let mut url = reqwest::Url::parse(&format!("{scheme}://{host_fmt}:{}", s.custom_proxy_port)).ok()?;
+            if !s.custom_proxy_username.is_empty() {
+                let _ = url.set_username(&s.custom_proxy_username);
+                if !s.custom_proxy_password.is_empty() {
+                    let _ = url.set_password(Some(&s.custom_proxy_password));
+                }
+            }
+            Some(url.to_string())
+        }
+        _ => detect_system_proxy().proxy_url,
+    }
+}
+
+pub fn masked_proxy_display(proxy_url: &str) -> String {
+    match reqwest::Url::parse(proxy_url) {
+        Ok(mut u) => {
+            if !u.username().is_empty() {
+                let _ = u.set_password(None);
+            }
+            u.to_string()
+        }
+        Err(_) => proxy_url.to_string(),
+    }
+}
+
+pub fn build_http_client_with(
+    s: &ClientNetworkSettings,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        // Never borrow ambient OS proxy variables behind our back; we apply our
+        // own configured/detected proxy explicitly with bypass list support.
+        .no_proxy()
+        .timeout(timeout)
+        .user_agent(concat!("fury-agent/", env!("CARGO_PKG_VERSION")));
+
+    if s.compat_mode {
+        builder = builder.http1_only();
+    }
+
+    if let Some(proxy_url) = effective_proxy_url(s) {
+        let parsed = reqwest::Url::parse(&proxy_url)
+            .with_context(|| format!("invalid client proxy URL: {proxy_url}"))?;
+        let mut patterns = s.bypass_domains.clone();
+        if s.network_mode == "system" {
+            patterns.extend(detect_system_proxy().bypass_list);
+        }
+        let proxy = reqwest::Proxy::custom(move |target| {
+            let host = target.host_str().unwrap_or_default();
+            if domain_matches_bypass(host, &patterns) {
+                None
+            } else {
+                Some(parsed.clone())
+            }
+        });
+        builder = builder.proxy(proxy);
+    }
+
+    builder.build().context("build client HTTP client")
+}
+
+pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    build_http_client_with(&current(), timeout)
+}
+
+/// Returns a normalized copy of `base` forced into `"direct"` mode while
+/// retaining the configured IP query channel and compatibility flags.
+pub fn direct_only_settings(base: &ClientNetworkSettings) -> ClientNetworkSettings {
+    let mut direct = base.clone();
+    normalize_in_place(&mut direct);
+    direct.network_mode = "direct".to_string();
+    direct
+}
+
+async fn probe_ip_via_settings(settings: &ClientNetworkSettings) -> LocalNetworkCheckResult {
+    let mut normalized = settings.clone();
+    normalize_in_place(&mut normalized);
+    let settings = normalized;
+
+    let proxy_used = effective_proxy_url(&settings).map(|u| masked_proxy_display(&u));
+    let client = match build_http_client_with(&settings, Duration::from_secs(10)) {
+        Ok(c) => c,
+        Err(e) => {
+            return LocalNetworkCheckResult {
+                ok: false,
+                mode: settings.network_mode,
+                proxy_used,
+                channel: settings.ip_check_channel,
+                ip: None,
+                country: None,
+                country_code: None,
+                city: None,
+                timezone: None,
+                org: None,
+                latency_ms: None,
+                error: Some(format!("{e:#}")),
+            };
+        }
+    };
+
+    let endpoints = resolve_ip_check_endpoints(&settings);
+    let mut last_error: Option<String> = None;
+
+    for endpoint in endpoints {
+        let start = Instant::now();
+        let res = client
+            .get(&endpoint)
+            .header("Accept", "application/json")
+            .send()
+            .await;
+        match res {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    last_error = Some(format!("{endpoint} returned HTTP {}", status.as_u16()));
+                    continue;
+                }
+                if let Ok(body) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(ip) = body
+                        .get("ip")
+                        .or_else(|| body.get("query"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let country_code = body
+                            .get("country_code")
+                            .or_else(|| body.get("countryCode"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                body.get("country")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| s.len() == 2)
+                                    .map(|s| s.to_ascii_uppercase())
+                            });
+                        let country = body
+                            .get("country_name")
+                            .or_else(|| body.get("country"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let city = body
+                            .get("city")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string);
+                        let timezone = match body.get("timezone") {
+                            Some(serde_json::Value::String(z)) if !z.trim().is_empty() => {
+                                Some(z.trim().to_string())
+                            }
+                            Some(serde_json::Value::Object(obj)) => obj
+                                .get("id")
+                                .or_else(|| obj.get("name"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.trim().to_string()),
+                            _ => None,
+                        };
+                        let org = body
+                            .get("org")
+                            .or_else(|| body.get("isp"))
+                            .or_else(|| body.pointer("/connection/isp"))
+                            .or_else(|| body.pointer("/connection/org"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string);
+
+                        return LocalNetworkCheckResult {
+                            ok: true,
+                            mode: settings.network_mode,
+                            proxy_used,
+                            channel: endpoint,
+                            ip: Some(ip.to_string()),
+                            country,
+                            country_code,
+                            city,
+                            timezone,
+                            org,
+                            latency_ms: Some(start.elapsed().as_millis() as u64),
+                            error: None,
+                        };
+                    }
+                    last_error = Some(format!("{endpoint} 响应中未包含 IP 字段"));
+                } else {
+                    last_error = Some(format!("{endpoint} 返回了非 JSON 内容"));
+                }
+            }
+            Err(e) => {
+                last_error = Some(format!("{endpoint}: {e}"));
+            }
+        }
+    }
+
+    LocalNetworkCheckResult {
+        ok: false,
+        mode: settings.network_mode,
+        proxy_used,
+        channel: settings.ip_check_channel,
+        ip: None,
+        country: None,
+        country_code: None,
+        city: None,
+        timezone: None,
+        org: None,
+        latency_ms: None,
+        error: Some(last_error.unwrap_or_else(|| "网络检测失败".to_string())),
+    }
+}
+
+/// Checks the real direct local network (always bypassing client system/custom proxies).
+pub async fn check_local_network(
+    override_settings: Option<ClientNetworkSettings>,
+) -> LocalNetworkCheckResult {
+    let base = override_settings.unwrap_or_else(current);
+    let direct_cfg = direct_only_settings(&base);
+    probe_ip_via_settings(&direct_cfg).await
+}
+
+/// Checks client proxy connectivity and exit IP via system proxy or custom proxy.
+pub async fn check_proxy_network(
+    override_settings: Option<ClientNetworkSettings>,
+) -> ProxyNetworkCheckResult {
+    let mut settings = override_settings.unwrap_or_else(current);
+    normalize_in_place(&mut settings);
+
+    match settings.network_mode.as_str() {
+        "direct" => {
+            let sys = detect_system_proxy();
+            ProxyNetworkCheckResult {
+                ok: false,
+                mode: "direct".to_string(),
+                proxy_used: None,
+                source: None,
+                reachable: None,
+                tcp_latency_ms: None,
+                channel: settings.ip_check_channel,
+                ip: None,
+                country: None,
+                country_code: None,
+                city: None,
+                timezone: None,
+                org: None,
+                latency_ms: None,
+                error: Some(
+                    "当前网络模式为「直接连接」，代理网络检测仅适用于「系统代理」或「自定义代理」；检测直连出口请点击「检测本地网络」"
+                        .to_string(),
+                ),
+                system_proxy: Some(sys),
+            }
+        }
+        "custom" => {
+            let host = settings.custom_proxy_host.trim().to_string();
+            let port = settings.custom_proxy_port;
+            if host.is_empty() || port == 0 {
+                return ProxyNetworkCheckResult {
+                    ok: false,
+                    mode: "custom".to_string(),
+                    proxy_used: None,
+                    source: Some("custom".to_string()),
+                    reachable: Some(false),
+                    tcp_latency_ms: None,
+                    channel: settings.ip_check_channel,
+                    ip: None,
+                    country: None,
+                    country_code: None,
+                    city: None,
+                    timezone: None,
+                    org: None,
+                    latency_ms: None,
+                    error: Some("请先填写有效的自定义代理服务器地址和端口 (1-65535)".to_string()),
+                    system_proxy: None,
+                };
+            }
+
+            let proxy_used = effective_proxy_url(&settings).map(|u| masked_proxy_display(&u));
+            let tcp_start = Instant::now();
+            let tcp_res = tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::net::TcpStream::connect((host.as_str(), port)),
+            )
+            .await;
+
+            let tcp_latency_ms = match tcp_res {
+                Ok(Ok(_stream)) => Some(tcp_start.elapsed().as_millis() as u64),
+                Ok(Err(e)) => {
+                    return ProxyNetworkCheckResult {
+                        ok: false,
+                        mode: "custom".to_string(),
+                        proxy_used,
+                        source: Some("custom".to_string()),
+                        reachable: Some(false),
+                        tcp_latency_ms: None,
+                        channel: settings.ip_check_channel,
+                        ip: None,
+                        country: None,
+                        country_code: None,
+                        city: None,
+                        timezone: None,
+                        org: None,
+                        latency_ms: None,
+                        error: Some(format!("自定义代理 {host}:{port} 无法连接: {e}")),
+                        system_proxy: None,
+                    };
+                }
+                Err(_) => {
+                    return ProxyNetworkCheckResult {
+                        ok: false,
+                        mode: "custom".to_string(),
+                        proxy_used,
+                        source: Some("custom".to_string()),
+                        reachable: Some(false),
+                        tcp_latency_ms: None,
+                        channel: settings.ip_check_channel,
+                        ip: None,
+                        country: None,
+                        country_code: None,
+                        city: None,
+                        timezone: None,
+                        org: None,
+                        latency_ms: None,
+                        error: Some(format!("连接自定义代理 {host}:{port} 超时")),
+                        system_proxy: None,
+                    };
+                }
+            };
+
+            let probe = probe_ip_via_settings(&settings).await;
+            ProxyNetworkCheckResult {
+                ok: probe.ok,
+                mode: "custom".to_string(),
+                proxy_used: probe.proxy_used.or(proxy_used),
+                source: Some("custom".to_string()),
+                reachable: Some(true),
+                tcp_latency_ms,
+                channel: probe.channel,
+                ip: probe.ip,
+                country: probe.country,
+                country_code: probe.country_code,
+                city: probe.city,
+                timezone: probe.timezone,
+                org: probe.org,
+                latency_ms: probe.latency_ms,
+                error: probe.error,
+                system_proxy: None,
+            }
+        }
+        _ => {
+            let sys = check_system_proxy().await;
+            let sys_proxy_display = sys.proxy_url.as_deref().map(masked_proxy_display);
+            if !sys.enabled || sys.proxy_url.is_none() {
+                return ProxyNetworkCheckResult {
+                    ok: false,
+                    mode: "system".to_string(),
+                    proxy_used: None,
+                    source: Some(sys.source.clone()),
+                    reachable: Some(false),
+                    tcp_latency_ms: None,
+                    channel: settings.ip_check_channel,
+                    ip: None,
+                    country: None,
+                    country_code: None,
+                    city: None,
+                    timezone: None,
+                    org: None,
+                    latency_ms: None,
+                    error: Some(
+                        "未检测到已开启的系统代理，请确认代理客户端已开启系统代理或切换为自定义代理"
+                            .to_string(),
+                    ),
+                    system_proxy: Some(sys),
+                };
+            }
+            if sys.reachable == Some(false) {
+                let err = sys
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "系统代理端口无法连接".to_string());
+                let tcp_ms = sys.latency_ms;
+                let source = sys.source.clone();
+                return ProxyNetworkCheckResult {
+                    ok: false,
+                    mode: "system".to_string(),
+                    proxy_used: sys_proxy_display,
+                    source: Some(source),
+                    reachable: Some(false),
+                    tcp_latency_ms: tcp_ms,
+                    channel: settings.ip_check_channel,
+                    ip: None,
+                    country: None,
+                    country_code: None,
+                    city: None,
+                    timezone: None,
+                    org: None,
+                    latency_ms: None,
+                    error: Some(err),
+                    system_proxy: Some(sys),
+                };
+            }
+
+            let probe = probe_ip_via_settings(&settings).await;
+            let tcp_ms = sys.latency_ms;
+            let source = sys.source.clone();
+            ProxyNetworkCheckResult {
+                ok: probe.ok,
+                mode: "system".to_string(),
+                proxy_used: probe.proxy_used.or(sys_proxy_display),
+                source: Some(source),
+                reachable: Some(true),
+                tcp_latency_ms: tcp_ms,
+                channel: probe.channel,
+                ip: probe.ip,
+                country: probe.country,
+                country_code: probe.country_code,
+                city: probe.city,
+                timezone: probe.timezone,
+                org: probe.org,
+                latency_ms: probe.latency_ms,
+                error: probe.error,
+                system_proxy: Some(sys),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_windows_proxy_server_handles_bare_and_multi_protocol() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
+                .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks5://127.0.0.1:1080").as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[test]
+    fn bypass_domain_matching_handles_wildcards_and_local() {
+        let patterns = vec![
+            "*.internal.lan".to_string(),
+            ".cn".to_string(),
+            "192.168.*".to_string(),
+            "<local>".to_string(),
+        ];
+        assert!(domain_matches_bypass("localhost", &patterns));
+        assert!(domain_matches_bypass("127.0.0.1", &patterns));
+        assert!(domain_matches_bypass("api.internal.lan", &patterns));
+        assert!(domain_matches_bypass("baidu.cn", &patterns));
+        assert!(domain_matches_bypass("192.168.1.50", &patterns));
+        assert!(domain_matches_bypass("my-nas", &patterns));
+        assert!(!domain_matches_bypass("github.com", &patterns));
+    }
+
+    #[test]
+    fn client_network_settings_roundtrip_and_endpoints() {
+        let dir = std::env::temp_dir().join(format!("fury-cnet-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("FURY_HOME");
+        std::env::set_var("FURY_HOME", &dir);
+
+        let def = current();
+        assert_eq!(def.network_mode, "system");
+        assert!(def.gateway_auto_start);
+
+        let updated = save(&ClientNetworkSettings {
+            network_mode: "custom".into(),
+            compat_mode: true,
+            custom_proxy_kind: "socks5".into(),
+            custom_proxy_host: "127.0.0.1".into(),
+            custom_proxy_port: 10808,
+            custom_proxy_username: "user1".into(),
+            custom_proxy_password: "secret".into(),
+            auto_check_proxy_ip: false,
+            ip_check_channel: "ipinfo".into(),
+            ip_check_custom_url: String::new(),
+            bypass_domains: vec!["localhost".into(), " *.corp.local ".into()],
+            gateway_auto_start: false,
+        })
+        .unwrap();
+
+        assert_eq!(updated.network_mode, "custom");
+        assert!(!updated.gateway_auto_start);
+        assert_eq!(
+            effective_proxy_url(&updated).as_deref(),
+            Some("socks5h://user1:secret@127.0.0.1:10808")
+        );
+        assert_eq!(
+            resolve_ip_check_endpoints(&updated),
+            vec!["https://ipinfo.io/json".to_string()]
+        );
+        let reloaded = load();
+        assert_eq!(reloaded, updated);
+
+        match prev {
+            Some(v) => std::env::set_var("FURY_HOME", v),
+            None => std::env::remove_var("FURY_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_only_settings_forces_direct_mode_and_preserves_channel() {
+        let custom = ClientNetworkSettings {
+            network_mode: "custom".into(),
+            compat_mode: true,
+            custom_proxy_kind: "socks5".into(),
+            custom_proxy_host: "127.0.0.1".into(),
+            custom_proxy_port: 10808,
+            ip_check_channel: "ipinfo".into(),
+            ..Default::default()
+        };
+        let direct = direct_only_settings(&custom);
+        assert_eq!(direct.network_mode, "direct");
+        assert_eq!(effective_proxy_url(&direct), None);
+        assert_eq!(direct.ip_check_channel, "ipinfo");
+        assert!(direct.compat_mode);
+    }
+
+    #[tokio::test]
+    async fn check_proxy_network_rejects_direct_and_incomplete_custom() {
+        let direct = ClientNetworkSettings {
+            network_mode: "direct".into(),
+            ..Default::default()
+        };
+        let r_direct = check_proxy_network(Some(direct)).await;
+        assert!(!r_direct.ok);
+        assert_eq!(r_direct.mode, "direct");
+        assert!(r_direct.error.is_some());
+
+        let bad_custom = ClientNetworkSettings {
+            network_mode: "custom".into(),
+            custom_proxy_kind: "http".into(),
+            custom_proxy_host: String::new(),
+            custom_proxy_port: 0,
+            ..Default::default()
+        };
+        let r_custom = check_proxy_network(Some(bad_custom)).await;
+        assert!(!r_custom.ok);
+        assert_eq!(r_custom.mode, "custom");
+        assert_eq!(r_custom.reachable, Some(false));
+        assert!(r_custom.error.is_some());
+    }
+}
