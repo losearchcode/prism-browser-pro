@@ -7,14 +7,6 @@
 name: pages
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - tools/detect-suite/probe.html
-      - tools/detect-suite/probe.js
-      - tools/detect-suite/sw-probe.js
-      - tools/detect-suite/site/**
-      - .github/workflows/pages.yml
   workflow_dispatch:
 
 permissions:
