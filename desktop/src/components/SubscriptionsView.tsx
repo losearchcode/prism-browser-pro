@@ -567,7 +567,11 @@ export function SubscriptionsView({
   const [subs, setSubs] = useState<SubscriptionRow[]>([]);
   const [nodes, setNodes] = useState<SubscriptionNodeRow[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [gwBusy, setGwBusy] = useState(false);
+  const [syncingSub, setSyncingSub] = useState(false);
+  const [importingUris, setImportingUris] = useState(false);
+  const [probingBatch, setProbingBatch] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [subName, setSubName] = useState("");
   const [subUrl, setSubUrl] = useState("");
@@ -618,13 +622,22 @@ export function SubscriptionsView({
     }
   };
 
+  const refreshAll = async () => {
+    setRefreshing(true);
+    try {
+      await loadAll();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   useEffect(() => {
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const startGateway = async () => {
-    setBusy(true);
+    setGwBusy(true);
     try {
       const st = await api.gatewayStart();
       setStatus(st);
@@ -632,12 +645,12 @@ export function SubscriptionsView({
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setGwBusy(false);
     }
   };
 
   const stopGateway = async () => {
-    setBusy(true);
+    setGwBusy(true);
     try {
       const st = await api.gatewayStop();
       setStatus(st);
@@ -645,14 +658,14 @@ export function SubscriptionsView({
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setGwBusy(false);
     }
   };
 
   const addAndSync = async () => {
     const url = subUrl.trim();
     if (!url) return;
-    setBusy(true);
+    setSyncingSub(true);
     try {
       const name = subName.trim() || "未命名订阅";
       const created = await api.subscriptionsUpsert(null, name, url, "auto", 360);
@@ -663,25 +676,25 @@ export function SubscriptionsView({
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setSyncingSub(false);
     }
   };
 
   const syncSub = async (id: string) => {
-    setBusy(true);
+    setSyncingSub(true);
     try {
       await api.subscriptionsSync(id);
       await loadAll();
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setSyncingSub(false);
     }
   };
 
   const removeSub = async (id: string) => {
     if (!window.confirm(pt("sub.deleteSubConfirm"))) return;
-    setBusy(true);
+    setSyncingSub(true);
     try {
       await api.subscriptionsDelete(id);
       if (filterSub === id) setFilterSub("all");
@@ -689,14 +702,14 @@ export function SubscriptionsView({
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setSyncingSub(false);
     }
   };
 
   const importUris = async () => {
     const raw = uriText.trim();
     if (!raw) return;
-    setBusy(true);
+    setImportingUris(true);
     try {
       await api.subscriptionImportUris(raw);
       setUriText("");
@@ -704,20 +717,20 @@ export function SubscriptionsView({
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setImportingUris(false);
     }
   };
 
   const probeBatch = async (nodeIds: string[]) => {
     if (nodeIds.length === 0) return;
-    setBusy(true);
+    setProbingBatch(true);
     try {
       await api.subscriptionProbeNodes(nodeIds);
       await loadAll();
     } catch (e) {
       onError(say(e));
     } finally {
-      setBusy(false);
+      setProbingBatch(false);
     }
   };
 
@@ -815,27 +828,41 @@ export function SubscriptionsView({
 
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return scopedSourceNodes.filter((n) => {
-      if (filterRegion === "__unknown__") {
-        if ((n.country_code ?? "").trim() !== "") return false;
-      } else if (filterRegion !== "all") {
-        if ((n.country_code ?? "").trim().toUpperCase() !== filterRegion) return false;
-      }
-      if (filterStatus !== "all" && classifyNodeStatus(n) !== filterStatus) {
-        return false;
-      }
-      if (filterProto !== "all" && (n.protocol ?? "").trim().toLowerCase() !== filterProto) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        n.name.toLowerCase().includes(q) ||
-        n.server.toLowerCase().includes(q) ||
-        n.protocol.toLowerCase().includes(q) ||
-        (n.country_code ?? "").toLowerCase().includes(q) ||
-        (n.exit_ip ?? "").toLowerCase().includes(q)
-      );
-    });
+    const statusOrder: Record<NodeStatusKind, number> = { healthy: 0, untested: 1, failed: 2 };
+    return scopedSourceNodes
+      .filter((n) => {
+        if (filterRegion === "__unknown__") {
+          if ((n.country_code ?? "").trim() !== "") return false;
+        } else if (filterRegion !== "all") {
+          if ((n.country_code ?? "").trim().toUpperCase() !== filterRegion) return false;
+        }
+        if (filterStatus !== "all" && classifyNodeStatus(n) !== filterStatus) {
+          return false;
+        }
+        if (filterProto !== "all" && (n.protocol ?? "").trim().toLowerCase() !== filterProto) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          n.name.toLowerCase().includes(q) ||
+          n.server.toLowerCase().includes(q) ||
+          n.protocol.toLowerCase().includes(q) ||
+          (n.country_code ?? "").toLowerCase().includes(q) ||
+          (n.exit_ip ?? "").toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const sa = classifyNodeStatus(a);
+        const sb = classifyNodeStatus(b);
+        if (sa !== sb) return statusOrder[sa] - statusOrder[sb];
+        if (sa === "healthy") {
+          const la = a.latency_ms ?? Number.MAX_SAFE_INTEGER;
+          const lb = b.latency_ms ?? Number.MAX_SAFE_INTEGER;
+          if (la !== lb) return la - lb;
+        }
+        if (a.is_orphaned !== b.is_orphaned) return a.is_orphaned ? 1 : -1;
+        return a.name.localeCompare(b.name);
+      });
   }, [scopedSourceNodes, filterRegion, filterStatus, filterProto, query]);
 
   return (
@@ -866,20 +893,20 @@ export function SubscriptionsView({
           </div>
           <div className="proGwActions">
             {!status?.running ? (
-              <button className="primary" disabled={busy} onClick={() => void startGateway()}>
-                {busy ? pt("sub.gwStarting") : pt("sub.gwStart")}
+              <button className="primary" disabled={gwBusy} onClick={() => void startGateway()}>
+                {gwBusy ? pt("sub.gwStarting") : pt("sub.gwStart")}
               </button>
             ) : (
               <button
                 className="ghost"
-                disabled={busy || (status.active_profiles ?? 0) > 0}
+                disabled={gwBusy || (status.active_profiles ?? 0) > 0}
                 title={(status.active_profiles ?? 0) > 0 ? pt("sub.gwStopBusyHint") : undefined}
                 onClick={() => void stopGateway()}
               >
                 {pt("sub.gwStop")}
               </button>
             )}
-            <button className="ghost" disabled={busy} onClick={() => void loadAll()}>
+            <button className="ghost" disabled={refreshing} onClick={() => void refreshAll()}>
               <Icon name="refresh" size={14} /> {pt("sub.gwRefresh")}
             </button>
             <button className="ghost" onClick={toggleSetup}>
@@ -914,10 +941,10 @@ export function SubscriptionsView({
             <div className="proSetupCardFoot">
               <button
                 className="primary"
-                disabled={busy || !subUrl.trim()}
+                disabled={syncingSub || !subUrl.trim()}
                 onClick={() => void addAndSync()}
               >
-                {busy ? pt("sub.syncing") : pt("sub.saveAndSync")}
+                {syncingSub ? pt("sub.syncing") : pt("sub.saveAndSync")}
               </button>
             </div>
           </div>
@@ -936,10 +963,10 @@ export function SubscriptionsView({
             <div className="proSetupCardFoot">
               <button
                 className="ghost"
-                disabled={busy || !uriText.trim()}
+                disabled={importingUris || !uriText.trim()}
                 onClick={() => void importUris()}
               >
-                {busy ? pt("sub.importing") : pt("sub.importBtn")}
+                {importingUris ? pt("sub.importing") : pt("sub.importBtn")}
               </button>
             </div>
           </div>
@@ -999,18 +1026,18 @@ export function SubscriptionsView({
                     <div className="row" style={{ gap: 6 }}>
                       <button
                         className="ghost"
-                        disabled={busy}
+                        disabled={syncingSub}
                         title={pt("sub.editSub")}
                         onClick={() => setEditingSub(s)}
                       >
                         <Icon name="pencil" size={14} /> {pt("sub.editSub")}
                       </button>
-                      <button className="ghost" disabled={busy} onClick={() => void syncSub(s.id)}>
+                      <button className="ghost" disabled={syncingSub} onClick={() => void syncSub(s.id)}>
                         <Icon name="refresh" size={14} /> {pt("sub.syncNow")}
                       </button>
                       <button
                         className="ghost"
-                        disabled={busy}
+                        disabled={syncingSub}
                         title={pt("sub.deleteSub")}
                         onClick={() => void removeSub(s.id)}
                       >
@@ -1055,11 +1082,11 @@ export function SubscriptionsView({
             type="button"
             className="ghost"
             style={{ marginLeft: "auto", whiteSpace: "nowrap", flexShrink: 0 }}
-            disabled={busy || filteredNodes.length === 0}
+            disabled={probingBatch || filteredNodes.length === 0}
             onClick={() => void probeBatch(filteredNodes.map((n) => n.id))}
           >
             <Icon name="probe" size={14} />{" "}
-            {busy ? pt("sub.probingAll") : pt("sub.probeAll", { n: filteredNodes.length })}
+            {probingBatch ? pt("sub.probingAll") : pt("sub.probeAll", { n: filteredNodes.length })}
           </button>
         </div>
 
@@ -1202,7 +1229,7 @@ export function SubscriptionsView({
                       <div className="row" style={{ justifyContent: "flex-end", gap: 4 }}>
                         <button
                           className="ghost"
-                          disabled={probingId === n.id || busy}
+                          disabled={probingId === n.id || probingBatch}
                           title={pt("sub.probeOne")}
                           onClick={() => void probeOne(n.id)}
                         >
@@ -1210,7 +1237,6 @@ export function SubscriptionsView({
                         </button>
                         <button
                           className="ghost"
-                          disabled={busy}
                           title={pt("sub.editNode")}
                           onClick={() => setEditingNode(n)}
                         >
@@ -1218,7 +1244,6 @@ export function SubscriptionsView({
                         </button>
                         <button
                           className="ghost"
-                          disabled={busy}
                           title={pt("sub.deleteNode")}
                           onClick={() => void deleteNode(n.id)}
                         >

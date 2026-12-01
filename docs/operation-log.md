@@ -947,3 +947,31 @@
   ```powershell
   git reset --hard HEAD~1
   ```
+
+---
+
+## Entry #37 — 2026-12-01 17:43 (+08:00) | 直连图标状态点、批量体检状态解耦、可用节点置顶排序与 `v0.7.5.4` 发布
+
+- **操作内容**：
+  1. **直连图标右上角补全状态圆点**（`desktop/src/components/NetworkChip.tsx`）：
+     - 移除 `kind !== "direct"` 渲染限制，使本地直连图标在右上角正常显示 `.netDot`（正常绿点、检测中琥珀色脉冲、异常红点）。
+  2. **代理池加载状态解耦与可用节点优先置顶排序**（`desktop/src/components/SubscriptionsView.tsx`）：
+     - 将原全局共用 `busy` 拆分为 `gwBusy`、`syncingSub`、`importingUris`、`probingBatch`、`refreshing` 五个互不干扰的独立加载状态，使批量真连接体检不再引起「保存并同步」/「导入节点」误进入加载中；
+     - 在 `filteredNodes` 增加排序逻辑，将正常可用节点按 `latency_ms` 升序置于最上方，其次为未体检节点与不可达节点。
+  3. **构建并发布 `v0.7.5.4` Windows 便携版**（`scripts/build-portable-release.ps1`、`prism` `main` + `v0.7.5.4`）：
+     - 通过 `scripts/build-portable-release.ps1 -Version "0.7.5.4" -RebuildGateway` 重编：
+       - `target/release/fury-desktop.exe`（`21,984,768` 字节，SHA-256：`9072906e59e9f8dedf51eb71b70a921f197730520502d97322f3ea1ee07595e3`，内置 `0.7.5.4`）
+       - `target/release/fury-agent.exe` 与 `desktop/src-tauri/binaries/fury-agent-x86_64-pc-windows-msvc.exe`（均 `23,607,808` 字节，SHA-256：`1d7fd2932c3c1a0d7362a03116750db06872eb2cd5a30fc9bfacf5860851becf`，运行时输出 `fury-agent 0.7.5.4`）
+       - `target/release/mz-net-gateway.exe`、`desktop/src-tauri/binaries/mz-net-gateway.exe` 与 `services/net-gateway/bin/mz-net-gateway.exe`（均 `39,627,264` 字节，SHA-256：`4bbd89894c4e39388a7a418475e3cb3768a884b6764518c68fda5c3a57748370`）
+       - `dist-release/prism-browser-pro-0.7.5.4-windows-x64-portable.zip`（`32,014,238` 字节，SHA-256：`98a7be74d172880321e5c45075eda034feb1f46881d200971b6ff50dea5e7127`）与 `dist-release/latest-portable.json`（`"version": "0.7.5.4"`）。
+     - 基于本地 `main^{tree}` 生成脱敏提交 `prism-publish` 与附注标签 `v0.7.5.4` 推送至 `prism`。
+- **验证结果**：
+  - Release 前端构建（`tsc --noEmit && vite build`）：`119 modules transformed`（`2.68s`）及 `fury-desktop.exe` 优化编译通过，退出码 `0`。
+  - 全仓库隐私扫描（本机用户路径、盘符路径、个人邮箱及测试订阅关键字）：零命中。
+- **Git Commit / Tag**：
+  - 本地提交：`checkpoint/34-direct-dot-isolated-probe-busy-and-healthy-first`（`0f63851`）→ `checkpoint/35-release-v0.7.5.4`（本地 `main`）
+  - 公开仓库发布 Tag：`v0.7.5.4`（remote `prism`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```

@@ -395,7 +395,7 @@ export function NetworkChip(props: NetworkChipProps) {
           ) : (
             <Icon name="globe" size={15} />
           )}
-          {kind !== "direct" && <span className="netDot" />}
+          <span className="netDot" />
           {(kind === "gateway" || kind === "chain") && (
             <span className="netGwMark">{kind === "chain" ? "⛓" : "GW"}</span>
           )}
