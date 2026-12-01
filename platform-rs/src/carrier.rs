@@ -144,6 +144,13 @@ impl Carrier {
         }
     }
 
+    /// Raw Win32 HANDLE value for explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+    #[cfg(windows)]
+    pub fn raw_handle(&self) -> isize {
+        use std::os::windows::io::AsRawHandle;
+        self.0.file.as_raw_handle() as isize
+    }
+
     /// Arranges for the child to receive it. Call before `spawn`.
     pub fn attach(&self, cmd: &mut std::process::Command) {
         #[cfg(unix)]

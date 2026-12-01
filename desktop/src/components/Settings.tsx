@@ -11,6 +11,8 @@ import {
   type LocalNetworkCheckResult,
   type ProxyNetworkCheckResult,
   type Shell,
+  type SubscriptionNodeRow,
+  type SystemIsolationStatus,
   type UpdateProgress,
   type UpdateSourceConfig,
   type UpstreamFuryCheck,
@@ -1322,6 +1324,7 @@ const DEFAULT_CLIENT_NET: ClientNetworkSettings = {
   ip_check_custom_url: "",
   bypass_domains: ["localhost", "127.0.0.1"],
   gateway_auto_start: true,
+  strict_system_isolation: false,
 };
 
 function toExitSummary(res: ProxyNetworkCheckResult): LocalNetworkCheckResult {
@@ -1352,8 +1355,12 @@ function NetworkSettingsPanel({
   const { pt } = useProI18n();
 
   const [cfg, setCfg] = useState<ClientNetworkSettings>(DEFAULT_CLIENT_NET);
+  const [builtinNodes, setBuiltinNodes] = useState<SubscriptionNodeRow[]>([]);
+  const [savedBuiltinNode, setSavedBuiltinNode] = useState<string | null>(null);
   const [whitelistText, setWhitelistText] = useState("localhost\n127.0.0.1");
   const [gwStatus, setGwStatus] = useState<GatewayStatus | null>(null);
+  const [isoStatus, setIsoStatus] = useState<SystemIsolationStatus | null>(null);
+  const [isoBusy, setIsoBusy] = useState(false);
   const [localCheck, setLocalCheck] = useState<LocalNetworkCheckResult | null>(null);
   const [proxyCheck, setProxyCheck] = useState<ProxyNetworkCheckResult | null>(null);
   const [checkingLocal, setCheckingLocal] = useState(false);
@@ -1363,17 +1370,47 @@ function NetworkSettingsPanel({
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const refreshIsolationStatus = async () => {
+    setIsoBusy(true);
+    try {
+      const iso = await api.systemIsolationStatus();
+      setIsoStatus(iso);
+    } catch {
+      // Ignore if backend does not support systemIsolationStatus yet
+    } finally {
+      setIsoBusy(false);
+    }
+  };
+
   useEffect(() => {
-    void Promise.all([api.clientNetworkGet(), api.gatewayStatus()])
-      .then(([net, gw]) => {
+    void Promise.all([
+      api.clientNetworkGet(),
+      api.gatewayStatus(),
+      api.systemIsolationStatus().catch(() => null),
+    ])
+      .then(([net, gw, iso]) => {
         setCfg(net);
+        setSavedBuiltinNode(net.network_mode === "builtin" ? net.builtin_node_id ?? null : null);
         setWhitelistText((net.bypass_domains ?? []).join("\n"));
         setGwStatus(gw);
         onGatewayStatus?.(gw);
+        if (iso) setIsoStatus(iso);
       })
       .catch((e) => setError(say(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (cfg.network_mode !== "builtin") return;
+    let cancelled = false;
+    void api.subscriptionNodes(null).then((nodes) => {
+      if (!cancelled) setBuiltinNodes(nodes.filter((node) => !node.is_orphaned));
+    }).catch((e) => {
+      if (!cancelled) setError(say(e));
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfg.network_mode]);
 
   const buildDraft = (override?: Partial<ClientNetworkSettings>): ClientNetworkSettings => {
     const merged = { ...cfg, ...override };
@@ -1393,9 +1430,11 @@ function NetworkSettingsPanel({
     try {
       const saved = await api.clientNetworkSet(next);
       setCfg(saved);
+      setSavedBuiltinNode(saved.network_mode === "builtin" ? saved.builtin_node_id ?? null : null);
       setWhitelistText((saved.bypass_domains ?? []).join("\n"));
       setSavedMsg(pt("net.savedToast"));
       onNetworkUpdated?.(saved);
+      void refreshIsolationStatus();
       window.setTimeout(() => setSavedMsg(null), 2600);
     } catch (e) {
       setError(say(e));
@@ -1479,6 +1518,7 @@ function NetworkSettingsPanel({
               onChange={(e) => {
                 const mode = e.target.value as ClientNetworkSettings["network_mode"];
                 setProxyCheck(null);
+                setLocalCheck(null);
                 setCfg((c) => ({
                   ...c,
                   network_mode: mode,
@@ -1488,9 +1528,34 @@ function NetworkSettingsPanel({
               <option value="system">{pt("net.modeSystem")}</option>
               <option value="direct">{pt("net.modeDirect")}</option>
               <option value="custom">{pt("net.modeCustom")}</option>
+              <option value="builtin">{pt("net.modeBuiltin")}</option>
             </Select>
           </div>
         </div>
+
+        {cfg.network_mode === "builtin" && (
+          <div className="proSettingRow">
+            <div className="proSettingMeta">
+              <label className="proSettingLabel" htmlFor="builtin-proxy-node">{pt("net.builtinNode")}</label>
+              <div className="proSettingSub">{builtinNodes.length ? pt("net.builtinDesc") : pt("net.builtinEmpty")}</div>
+            </div>
+            <div className="proSettingCtrl" style={{ width: 210 }}>
+              <Select
+                id="builtin-proxy-node"
+                value={cfg.builtin_node_id ?? ""}
+                onChange={(e) => {
+                  setProxyCheck(null);
+                  setCfg((c) => ({ ...c, builtin_node_id: e.target.value || null }));
+                }}
+              >
+                <option value="">{pt("net.builtinSelect")}</option>
+                {builtinNodes.map((node) => (
+                  <option key={node.id} value={node.id}>{node.name} · {node.protocol}</option>
+                ))}
+              </Select>
+            </div>
+          </div>
+        )}
 
         {cfg.network_mode === "custom" && (
           <div
@@ -1588,7 +1653,7 @@ function NetworkSettingsPanel({
             <div className="proSettingSub">{pt("net.checkLocalDesc")}</div>
           </div>
           <div className="proSettingCtrl">
-            <button type="button" disabled={checkingLocal} onClick={() => void runCheckLocal()}>
+            <button type="button" disabled={checkingLocal || cfg.network_mode === "builtin"} onClick={() => void runCheckLocal()}>
               <Icon name="probe" size={14} />{" "}
               {checkingLocal ? pt("net.checkingBtn") : pt("net.checkBtn")}
             </button>
@@ -1625,6 +1690,8 @@ function NetworkSettingsPanel({
               <span className={`proBadge ${cfg.network_mode !== "direct" ? "ok" : ""}`}>
                 {cfg.network_mode === "custom"
                   ? pt("net.badgeCustomProxy")
+                  : cfg.network_mode === "builtin"
+                    ? pt("net.modeBuiltin")
                   : cfg.network_mode === "system"
                     ? pt("net.badgeSysProxy")
                     : pt("net.badgeProxyAny")}
@@ -1633,6 +1700,8 @@ function NetworkSettingsPanel({
             <div className="proSettingSub">
               {cfg.network_mode === "custom"
                 ? pt("net.checkProxyDescCustom")
+                : cfg.network_mode === "builtin"
+                  ? pt("net.builtinDesc")
                 : cfg.network_mode === "direct"
                   ? pt("net.checkProxyDescDirect")
                   : pt("net.checkProxyDescSystem")}
@@ -1641,7 +1710,8 @@ function NetworkSettingsPanel({
           <div className="proSettingCtrl">
             <button
               type="button"
-              disabled={checkingProxy || cfg.network_mode === "direct"}
+              disabled={checkingProxy || cfg.network_mode === "direct" ||
+                (cfg.network_mode === "builtin" && (!savedBuiltinNode || cfg.builtin_node_id !== savedBuiltinNode))}
               title={cfg.network_mode === "direct" ? pt("net.checkProxyDescDirect") : undefined}
               onClick={() => void runCheckProxy()}
             >
@@ -1756,6 +1826,65 @@ function NetworkSettingsPanel({
               <Icon name="refresh" size={13} />
             </button>
           </div>
+        </div>
+      </div>
+
+      <div className="proSection">
+        <div className="proSectionHead">
+          <span className="proSectionTitle">{pt("net.isoSection")}</span>
+          {isoStatus && (
+            <span
+              className={`proBadge ${
+                isoStatus.strict_enabled
+                  ? isoStatus.wfp_available
+                    ? "ok"
+                    : "bad"
+                  : "warn"
+              }`}
+            >
+              {isoStatus.strict_enabled
+                ? isoStatus.wfp_available
+                  ? pt("net.isoModeStrictReady")
+                  : pt("net.isoModeStrictBlocked")
+                : pt("net.isoModePortable")}
+            </span>
+          )}
+        </div>
+
+        <div className="proSwitchGroup" style={{ marginBottom: 10 }}>
+          <SwitchRow
+            title={pt("net.isoStrictToggle")}
+            description={pt("net.isoStrictToggleDesc")}
+            checked={Boolean(cfg.strict_system_isolation)}
+            onChange={(checked) => {
+              const next = buildDraft({ strict_system_isolation: checked });
+              setCfg(next);
+              void persist(next);
+            }}
+          />
+        </div>
+
+        <div className="row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+          <div className="muted small" style={{ flex: 1, minWidth: 220 }}>
+            {isoStatus && (
+              <div>
+                {isoStatus.elevated ? pt("net.isoPrivAdmin") : pt("net.isoPrivUser")}
+                {" · "}
+                {pt("net.isoActiveCount")}: {isoStatus.active_wfp_profiles}
+              </div>
+            )}
+            {isoStatus?.reason && (
+              <div style={{ marginTop: 4 }}>{isoStatus.reason}</div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="ghost"
+            disabled={isoBusy}
+            onClick={() => void refreshIsolationStatus()}
+          >
+            <Icon name="refresh" size={13} />
+          </button>
         </div>
       </div>
 

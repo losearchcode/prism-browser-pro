@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 
 use anyhow::Result;
 use fury_shared::persona::{Persona, ProfileContext};
@@ -19,6 +18,7 @@ const MAX_ENV_CHUNK_LEN: usize = 7000;
 pub struct GeckoLaunchSpec<'a> {
     pub binary_path: &'a Path,
     pub profile_dir: &'a Path,
+    pub runtime_tmp_dir: &'a Path,
     pub major_version: u32,
     pub persona: &'a Persona,
     pub context: &'a ProfileContext,
@@ -26,6 +26,7 @@ pub struct GeckoLaunchSpec<'a> {
     pub start_urls: &'a [String],
     pub background: bool,
     pub overrides: &'a fury_shared::overrides::MachineOverrides,
+    pub restrictions: fury_shared::rbac::LaunchRestrictions,
 }
 
 pub fn build_firefox_user_agent(os: &fury_shared::persona::PersonaOs, major: u32) -> String {
@@ -160,6 +161,7 @@ pub fn split_camou_env_chunks(config: &serde_json::Value) -> Result<BTreeMap<Str
 pub fn build_user_js(
     relay_port: u16,
     overrides: &fury_shared::overrides::MachineOverrides,
+    restrictions: &fury_shared::rbac::LaunchRestrictions,
 ) -> String {
     use fury_shared::overrides::{PermissionMode, WebRtcPolicy};
     let launch = overrides.launch.as_ref();
@@ -185,7 +187,9 @@ pub fn build_user_js(
     } else {
         r#"user_pref("privacy.donottrackheader.enabled", false);"#
     };
-    let pwd_pref = if launch.and_then(|l| l.disable_save_password) == Some(true) {
+    let pwd_pref = if restrictions.lock_data_export
+        || launch.and_then(|l| l.disable_save_password) == Some(true)
+    {
         r#"user_pref("signon.rememberSignons", false);"#
     } else {
         r#"user_pref("signon.rememberSignons", true);"#
@@ -200,6 +204,32 @@ pub fn build_user_js(
     } else {
         ""
     };
+    let devtools_prefs = if restrictions.lock_devtools {
+        concat!(
+            "user_pref(\"devtools.policy.disabled\", true);\n",
+            "user_pref(\"devtools.chrome.enabled\", false);\n",
+            "user_pref(\"devtools.debugger.remote-enabled\", false);\n",
+            "user_pref(\"devtools.debugger.prompt-connection\", false);\n",
+            "user_pref(\"devtools.inspector.enabled\", false);\n",
+            "user_pref(\"devtools.webconsole.enabled\", false);\n",
+            "user_pref(\"devtools.netmonitor.enabled\", false);\n",
+            "user_pref(\"devtools.storage.enabled\", false);"
+        )
+    } else {
+        "user_pref(\"devtools.policy.disabled\", false);"
+    };
+    let export_prefs = if restrictions.lock_data_export {
+        concat!(
+            "user_pref(\"signon.management.page.fileImport.enabled\", false);\n",
+            "user_pref(\"browser.bookmarks.autoExportHTML\", false);\n",
+            "user_pref(\"identity.fxaccounts.enabled\", false);\n",
+            "user_pref(\"services.sync.enabled\", false);\n",
+            "user_pref(\"extensions.getAddons.showPane\", false);\n",
+            "user_pref(\"xpinstall.enabled\", false);"
+        )
+    } else {
+        ""
+    };
     format!(
         r#"// Managed by Fury Gecko Launcher (Fail-Closed proxy routing)
 user_pref("network.proxy.type", 1);
@@ -208,9 +238,21 @@ user_pref("network.proxy.http_port", {relay_port});
 user_pref("network.proxy.ssl", "127.0.0.1");
 user_pref("network.proxy.ssl_port", {relay_port});
 user_pref("network.proxy.no_proxies_on", "");
+user_pref("network.proxy.allow_hijacking_localhost", true);
 user_pref("network.proxy.socks_remote_dns", true);
+user_pref("network.proxy.failover_direct", false);
+user_pref("network.proxy.failover_timeout", 0);
+user_pref("network.proxy.share_proxy_settings", true);
+user_pref("network.proxy.socks", "");
+user_pref("network.proxy.socks_port", 0);
+user_pref("network.http.http3.enable", false);
+user_pref("network.trr.mode", 5);
+user_pref("network.dns.disablePrefetch", true);
+user_pref("network.prefetch-next", false);
 user_pref("media.peerconnection.enabled", {peer_conn});
 user_pref("media.peerconnection.ice.proxy_only_if_behind_proxy", true);
+user_pref("media.peerconnection.ice.default_address_only", true);
+user_pref("media.peerconnection.ice.no_host", true);
 {geo_pref}
 {notif_pref}
 {img_pref}
@@ -218,6 +260,8 @@ user_pref("media.peerconnection.ice.proxy_only_if_behind_proxy", true);
 {pwd_pref}
 {restore_pref}
 {mute_pref}
+{devtools_prefs}
+{export_prefs}
 user_pref("app.update.enabled", false);
 user_pref("app.update.auto", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
@@ -229,11 +273,14 @@ user_pref("browser.tabs.warnOnClose", false);
     )
 }
 
-pub fn spawn(spec: &GeckoLaunchSpec<'_>) -> Result<Child> {
+pub fn spawn(spec: &GeckoLaunchSpec<'_>) -> Result<fury_platform::ManagedChild> {
     let ff_profile_dir = spec.profile_dir.join("firefox-profile");
-    let tmp_dir = spec.profile_dir.join("tmp");
+    let tmp_dir = spec.runtime_tmp_dir;
     std::fs::create_dir_all(&ff_profile_dir)?;
-    std::fs::create_dir_all(&tmp_dir)?;
+    std::fs::create_dir_all(tmp_dir)?;
+    if crate::paths::is_reparse_or_symlink(&std::fs::symlink_metadata(tmp_dir)?) {
+        anyhow::bail!("runtime temp dir must not be a symlink or reparse point: {}", tmp_dir.display());
+    }
 
     if let Some(launch) = &spec.overrides.launch {
         if launch.delete_cache_before_launch == Some(true) {
@@ -246,70 +293,66 @@ pub fn spawn(spec: &GeckoLaunchSpec<'_>) -> Result<Child> {
     }
 
     let user_js_path = ff_profile_dir.join("user.js");
-    std::fs::write(&user_js_path, build_user_js(spec.relay_port, spec.overrides))?;
+    std::fs::write(
+        &user_js_path,
+        build_user_js(spec.relay_port, spec.overrides, &spec.restrictions),
+    )?;
 
     let cfg = build_camoufox_config(spec.persona, spec.context, spec.major_version);
     let camou_env = split_camou_env_chunks(&cfg)?;
 
-    let mut cmd = Command::new(spec.binary_path);
-    cmd.arg("-profile")
-        .arg(&ff_profile_dir)
-        .arg("-no-remote");
+    let mut args = vec![
+        "-profile".to_string(),
+        ff_profile_dir.to_string_lossy().to_string(),
+        "-no-remote".to_string(),
+    ];
     if let Some(launch) = &spec.overrides.launch {
         if launch.headless == Some(true) {
-            cmd.arg("-headless");
+            args.push("-headless".to_string());
         }
         if launch.window_mode == Some(fury_shared::overrides::WindowMode::Custom) {
             if let Some(w) = launch.window_width {
-                cmd.arg("-width").arg(w.to_string());
+                args.push("-width".to_string());
+                args.push(w.to_string());
             }
             if let Some(h) = launch.window_height {
-                cmd.arg("-height").arg(h.to_string());
+                args.push("-height".to_string());
+                args.push(h.to_string());
             }
         }
     }
 
+    let mut validated_urls = Vec::new();
     for url in spec.start_urls {
-        let u = url.trim();
-        if !u.is_empty() {
-            cmd.arg(u);
+        if url.trim().is_empty() {
+            continue;
         }
+        validated_urls.push(crate::launcher::validate_http_start_url(url)?);
+    }
+    if !validated_urls.is_empty() {
+        args.push("--".to_string());
+        args.extend(validated_urls);
     }
 
-    for var in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd.env("TEMP", &tmp_dir).env("TMP", &tmp_dir);
-
+    let tmp_str = tmp_dir.to_string_lossy().to_string();
+    let mut env_set = vec![
+        ("TEMP".to_string(), tmp_str.clone()),
+        ("TMP".to_string(), tmp_str),
+    ];
     for (k, v) in camou_env {
-        cmd.env(k, v);
+        env_set.push((k, v));
     }
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if spec.background {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        } else {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-    }
-
-    Ok(cmd.spawn()?)
+    let child = fury_platform::spawn_unprivileged(&fury_platform::SpawnOptions {
+        program: spec.binary_path,
+        args: &args,
+        env_remove: &crate::launcher::PROXY_ENV_VARS,
+        env_set: &env_set,
+        inherit_handles: &[],
+        create_no_window: cfg!(windows),
+        force_restricted_token: false,
+    })?;
+    Ok(child)
 }
 
 #[cfg(test)]
@@ -346,8 +389,41 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&joined).unwrap();
         assert_eq!(parsed["screen.width"], persona.screen.width);
 
-        let js = build_user_js(43210, &fury_shared::overrides::MachineOverrides::default());
+        let unrestricted = fury_shared::rbac::LaunchRestrictions::for_perms(
+            fury_shared::rbac::PermSet::full_profile_work(),
+        );
+        let js = build_user_js(
+            43210,
+            &fury_shared::overrides::MachineOverrides::default(),
+            &unrestricted,
+        );
         assert!(js.contains("network.proxy.http_port\", 43210"));
         assert!(js.contains("network.proxy.no_proxies_on\", \"\""));
+        assert!(js.contains("network.proxy.allow_hijacking_localhost\", true"));
+        assert!(js.contains("network.proxy.failover_direct\", false"));
+        assert!(js.contains("network.http.http3.enable\", false"));
+        assert!(!js.contains("network.http.http3.enabled\""));
+        assert!(js.contains("network.trr.mode\", 5"));
+        assert!(js.contains("media.peerconnection.ice.no_host\", true"));
+        assert!(js.contains("devtools.policy.disabled\", false"));
+        assert!(js.contains("signon.rememberSignons\", true"));
+
+        let operator = fury_shared::rbac::LaunchRestrictions::for_perms(
+            fury_shared::rbac::PermSet::operator(),
+        );
+        let locked_js = build_user_js(
+            43210,
+            &fury_shared::overrides::MachineOverrides::default(),
+            &operator,
+        );
+        assert!(locked_js.contains("devtools.policy.disabled\", true"));
+        assert!(locked_js.contains("devtools.debugger.remote-enabled\", false"));
+        assert!(locked_js.contains("signon.rememberSignons\", false"));
+        assert!(locked_js.contains("identity.fxaccounts.enabled\", false"));
+        assert!(locked_js.contains("xpinstall.enabled\", false"));
+
+        assert!(crate::launcher::validate_http_start_url("https://example.com").is_ok());
+        assert!(crate::launcher::validate_http_start_url("--no-proxy-server").is_err());
+        assert!(crate::launcher::validate_http_start_url("file:///etc/passwd").is_err());
     }
 }

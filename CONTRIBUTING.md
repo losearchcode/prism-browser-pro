@@ -31,6 +31,10 @@ It refuses rather than guesses, so a file that comes out is a file that will
 launch. Read it before you send it: a persona describes YOUR computer — its
 GPU, screen, fonts, audio latency and installed speech voices.
 
+## Test network isolation
+
+Follow the [repository test isolation rules](AGENTS.md#测试网络隔离) for automated tests and manual verification.
+
 ## Reporting a detection
 
 If a site catches a Fury profile, that is the most valuable bug report this

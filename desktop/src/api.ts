@@ -635,6 +635,7 @@ export interface Shell {
   /** The agent's own sentence about why there is none, when it has one — a
    *  stale FURY_CORE reads nothing like a missing download. */
   core_problem: string | null;
+  core_integrity_status: "migration_required" | "corrupted" | null;
   /** Installed, but a different Chrome from the one this version claims to
    *  be. core_ready is false with it, so the download bar shows. */
   core_outdated?: { have: string; need: number } | null;
@@ -863,6 +864,7 @@ export const api = {
       agent_ready: false,
       core_ready: true,
       core_problem: null,
+      core_integrity_status: null,
       core_download: null,
       remember_org_key: true,
       version: "dev",
@@ -1348,8 +1350,8 @@ export const api = {
     rejected: { line: number; error: string; code?: string }[];
   }> => cmd("import_proxies", { text, namePrefix, origin: origin ?? null }),
 
-  exportCookies: (id: string): Promise<{ cookies: unknown[] }> =>
-    cmd("export_cookies", { id }),
+  exportCookies: (id: string, origin?: string): Promise<{ cookies: unknown[] }> =>
+    cmd("export_cookies", { id, origin }),
   importCookies: (
     id: string,
     cookies: unknown[],
@@ -1519,6 +1521,8 @@ export const api = {
     cmd<SystemProxyInfo>("client_network_check_system_proxy"),
   clientNetworkCheckProxy: (settings?: ClientNetworkSettings): Promise<ProxyNetworkCheckResult> =>
     cmd<ProxyNetworkCheckResult>("client_network_check_proxy", { settings: settings ?? null }),
+  systemIsolationStatus: (): Promise<SystemIsolationStatus> =>
+    cmd<SystemIsolationStatus>("system_isolation_status"),
   gatewayTripProfile: (profileId: string, reason?: string): Promise<unknown> =>
     cmd("gateway_trip_profile", { profileId, reason: reason ?? null }),
   gatewayResetProfile: (profileId: string): Promise<unknown> =>
@@ -1786,6 +1790,9 @@ export interface KernelInfo {
   expected_sha256: string;
   is_default: boolean;
   installed: boolean;
+  integrity_status?: "not_installed" | "verified" | "migration_required" | "corrupted";
+  integrity_message?: string | null;
+  repair_hint?: string | null;
   binary_path: string | null;
   storage_dir?: string;
   profile_count: number;
@@ -1800,7 +1807,8 @@ export interface KernelDownloadProgress {
 }
 
 export interface ClientNetworkSettings {
-  network_mode: "system" | "direct" | "custom";
+  network_mode: "system" | "direct" | "custom" | "builtin";
+  builtin_node_id?: string | null;
   compat_mode: boolean;
   custom_proxy_kind: "http" | "https" | "socks5";
   custom_proxy_host: string;
@@ -1812,6 +1820,18 @@ export interface ClientNetworkSettings {
   ip_check_custom_url: string;
   bypass_domains: string[];
   gateway_auto_start: boolean;
+  strict_system_isolation?: boolean;
+}
+
+export interface SystemIsolationStatus {
+  mode: "portable" | "strict_wfp";
+  strict_enabled: boolean;
+  os_supported: boolean;
+  elevated: boolean;
+  wfp_available: boolean;
+  active_wfp_profiles: number;
+  browser_deelevate_active: boolean;
+  reason: string | null;
 }
 
 export interface LocalNetworkCheckResult {

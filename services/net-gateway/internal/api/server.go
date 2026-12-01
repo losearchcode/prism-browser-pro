@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -18,23 +20,25 @@ import (
 
 // Server exposes the authenticated local Gateway RPC and SSE stream.
 type Server struct {
-	token     string
-	startedAt time.Time
-	router    *router.Manager
-	guard     *guard.AntiDriftGuard
-	hub       *guard.EventHub
-	mux       *http.ServeMux
+	token        string
+	startedAt    time.Time
+	router       *router.Manager
+	clientRouter *router.Manager
+	guard        *guard.AntiDriftGuard
+	hub          *guard.EventHub
+	mux          *http.ServeMux
 }
 
 // NewServer constructs the Gateway HTTP server.
 func NewServer(token string, rm *router.Manager, g *guard.AntiDriftGuard, hub *guard.EventHub) *Server {
 	s := &Server{
-		token:     token,
-		startedAt: time.Now().UTC(),
-		router:    rm,
-		guard:     g,
-		hub:       hub,
-		mux:       http.NewServeMux(),
+		token:        token,
+		startedAt:    time.Now().UTC(),
+		router:       rm,
+		clientRouter: router.NewManager(),
+		guard:        g,
+		hub:          hub,
+		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -44,11 +48,17 @@ func (s *Server) Handler() http.Handler {
 	return s.authMiddleware(s.mux)
 }
 
+func (s *Server) Close() {
+	s.clientRouter.CloseAll()
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.mux.HandleFunc("POST /v1/subscriptions/parse", s.handleParseSubscription)
 	s.mux.HandleFunc("POST /v1/subscriptions/diff", s.handleDiffSubscription)
 	s.mux.HandleFunc("POST /v1/nodes/probe", s.handleProbeNodes)
+	s.mux.HandleFunc("POST /v1/client-proxy", s.handleBindClientProxy)
+	s.mux.HandleFunc("DELETE /v1/client-proxy", s.handleUnbindClientProxy)
 	s.mux.HandleFunc("GET /v1/profiles", s.handleListProfiles)
 	s.mux.HandleFunc("POST /v1/profiles/{profile_id}/bind", s.handleBindProfile)
 	s.mux.HandleFunc("POST /v1/profiles/{profile_id}/switch", s.handleSwitchProfile)
@@ -56,6 +66,32 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/profiles/{profile_id}/trip", s.handleTripProfile)
 	s.mux.HandleFunc("POST /v1/profiles/{profile_id}/reset", s.handleResetProfile)
 	s.mux.HandleFunc("GET /v1/events/stream", s.handleEventsStream)
+}
+
+func (s *Server) handleBindClientProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Outbound map[string]any `json:"outbound"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bound, err := s.clientRouter.Bind(model.BindRequest{
+		ProfileID:       "client",
+		Mode:            "direct_node",
+		PrimaryOutbound: req.Outbound,
+		RoutingPolicy:   "strict_global",
+	}, nil, false)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, bound)
+}
+
+func (s *Server) handleUnbindClientProxy(w http.ResponseWriter, _ *http.Request) {
+	s.clientRouter.Unbind("client")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
@@ -196,14 +232,9 @@ func (s *Server) handleBindProfile(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusUnprocessableEntity, fmt.Sprintf("fail-closed: initial exit probe failed: %v", probeErr))
 			return
 		}
-		if req.BlockOnIPChange && req.ExpectedIP != "" && !strings.EqualFold(exitProfile.IP, strings.TrimSpace(req.ExpectedIP)) {
+		if err := guard.ValidateExitConstraints(req, exitProfile); err != nil {
 			s.router.Unbind(profileID)
-			writeJSONError(w, http.StatusUnprocessableEntity, fmt.Sprintf("fail-closed: exit ip drifted (%s != %s)", exitProfile.IP, req.ExpectedIP))
-			return
-		}
-		if req.BlockOnCountryChange && req.ExpectedCountry != "" && exitProfile.CountryCode != "" && !strings.EqualFold(exitProfile.CountryCode, strings.TrimSpace(req.ExpectedCountry)) {
-			s.router.Unbind(profileID)
-			writeJSONError(w, http.StatusUnprocessableEntity, fmt.Sprintf("fail-closed: exit country drifted (%s != %s)", exitProfile.CountryCode, req.ExpectedCountry))
+			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		udpOK := probe.CheckSOCKS5UDP(r.Context(), bound.ListenHost, bound.ListenPort, bound.Username, bound.Password, 3*time.Second)
@@ -224,6 +255,32 @@ func (s *Server) handleBindProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, bound)
 }
 
+func validateCandidateRoute(ctx context.Context, req model.BindRequest) (*model.ExitProfile, bool, error) {
+	port, user, pass, cleanup, err := router.StartEphemeralBindBox(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("fail-closed: candidate route startup failed: %w", err)
+	}
+	defer cleanup()
+
+	exitProfile, _, probeErr := probe.ProbeThroughLocalProxy(
+		ctx,
+		"127.0.0.1",
+		port,
+		user,
+		pass,
+		req.ProbeURL,
+		10*time.Second,
+	)
+	if probeErr != nil {
+		return nil, false, fmt.Errorf("fail-closed: candidate exit probe failed: %w", probeErr)
+	}
+	if err := guard.ValidateExitConstraints(req, exitProfile); err != nil {
+		return nil, false, err
+	}
+	udpOK := probe.CheckSOCKS5UDP(ctx, "127.0.0.1", port, user, pass, 3*time.Second)
+	return exitProfile, udpOK, nil
+}
+
 func (s *Server) handleSwitchProfile(w http.ResponseWriter, r *http.Request) {
 	profileID := strings.TrimSpace(r.PathValue("profile_id"))
 	var sw model.SwitchRequest
@@ -232,33 +289,37 @@ func (s *Server) handleSwitchProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.guard.StopWatch(profileID)
-	bound, err := s.router.HotSwitch(profileID, sw, nil, false)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, err.Error())
+	_, _, _, curReq, gen, ok := s.router.GetWithGen(profileID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("profile %q is not bound", profileID))
 		return
 	}
 
-	_, _, _, req, ok := s.router.Get(profileID)
+	candidateReq := router.MergeSwitchRequest(curReq, sw)
+	var exitProfile *model.ExitProfile
+	var udpOK bool
 	if !sw.SkipInitialProbe {
-		exitProfile, _, probeErr := probe.ProbeThroughLocalProxy(
-			r.Context(),
-			bound.ListenHost,
-			bound.ListenPort,
-			bound.Username,
-			bound.Password,
-			req.ProbeURL,
-			10*time.Second,
-		)
-		if probeErr == nil {
-			udpOK := probe.CheckSOCKS5UDP(r.Context(), bound.ListenHost, bound.ListenPort, bound.Username, bound.Password, 3*time.Second)
-			s.router.SetProbeMetadata(profileID, exitProfile, udpOK)
-			bound.ExitProfile = exitProfile
-			bound.UDPSupported = udpOK
+		var err error
+		exitProfile, udpOK, err = validateCandidateRoute(r.Context(), candidateReq)
+		if err != nil {
+			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			return
 		}
 	}
-	if ok {
-		s.guard.Watch(profileID, req, bound.ExitProfile)
+
+	bound, err := s.router.HotSwitchIfGen(profileID, gen, sw, exitProfile, udpOK)
+	if err != nil {
+		if errors.Is(err, router.ErrStaleOperation) || errors.Is(err, router.ErrProfileNotBound) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+		} else {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+
+	s.guard.StopWatch(profileID)
+	if _, _, _, committedReq, _, stillBound := s.router.GetWithGen(profileID); stillBound {
+		s.guard.Watch(profileID, committedReq, bound.ExitProfile)
 	}
 	s.hub.Publish(model.GatewayEvent{
 		Type:      "profile_switched",
@@ -314,13 +375,35 @@ func (s *Server) handleTripProfile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResetProfile(w http.ResponseWriter, r *http.Request) {
 	profileID := strings.TrimSpace(r.PathValue("profile_id"))
-	bound, err := s.router.ResetCircuit(profileID)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, err.Error())
+	_, _, _, curReq, gen, ok := s.router.GetWithGen(profileID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("profile %q is not bound", profileID))
 		return
 	}
-	if _, _, _, req, ok := s.router.Get(profileID); ok {
-		s.guard.Watch(profileID, req, bound.ExitProfile)
+
+	var exitProfile *model.ExitProfile
+	var udpOK bool
+	if !curReq.SkipInitialProbe {
+		var err error
+		exitProfile, udpOK, err = validateCandidateRoute(r.Context(), curReq)
+		if err != nil {
+			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+	}
+
+	bound, err := s.router.ResetCircuitIfGen(profileID, gen, exitProfile, udpOK)
+	if err != nil {
+		if errors.Is(err, router.ErrStaleOperation) || errors.Is(err, router.ErrProfileNotBound) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+		} else {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	s.guard.StopWatch(profileID)
+	if _, _, _, committedReq, _, stillBound := s.router.GetWithGen(profileID); stillBound {
+		s.guard.Watch(profileID, committedReq, bound.ExitProfile)
 	}
 	s.hub.Publish(model.GatewayEvent{
 		Type:      "circuit_reset",

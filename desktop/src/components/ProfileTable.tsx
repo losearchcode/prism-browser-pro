@@ -2,10 +2,12 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { flag } from "../flag";
 import { useI18n } from "../i18n";
 import { useProI18n } from "../i18nPro";
 import { Icon, IconButton } from "./Icon";
+import { NetworkChip } from "./NetworkChip";
+import type { ProfileTab } from "./ProfileDialog";
+import { RowMenu, type RowMenuItem } from "./RowMenu";
 import type {
   Me,
   Profile,
@@ -77,6 +79,7 @@ export function ProfileTable({
   onStop,
   onEdit,
   onEditProxy,
+  onEditTab,
   onCheckProxy,
   onRotateProxy,
   proxyActions,
@@ -114,6 +117,8 @@ export function ProfileTable({
   onEdit?: (p: Profile) => void;
   /** Opens the profile editor on its saved-proxy tab. */
   onEditProxy?: (p: Profile) => void;
+  /** Opens the profile editor on a specific tab (General, Device, Logins, ...). */
+  onEditTab?: (p: Profile, tab: ProfileTab) => void;
   /** Checks the proxy assigned to a visible profile. */
   onCheckProxy?: (p: Profile) => void;
   onRotateProxy?: (p: Profile) => void;
@@ -305,10 +310,6 @@ export function ProfileTable({
                 : gwCheck?.status === "error"
                   ? gwCheck.error ?? t("px.checkBad")
                   : checkLabel;
-          const rotationLabel = rotation?.status === "pending" ? t("px.rotating") : t("px.rotateNow");
-          const rotationTitle = rotation?.status === "error"
-              ? rotation.error ?? t("px.rotateFailed")
-              : rotationLabel;
           const exit = proxyExit(proxyAction, { country: p.proxy?.country, ip: p.proxy?.last_ip });
           const locked = p.lock !== null;
           const open = isOpenHere(p, { local, userId: me?.user_id, machine: thisMachine });
@@ -421,125 +422,41 @@ export function ProfileTable({
                   {p.project_name ?? <span className="dim">{t("col.noProject")}</span>}
                 </td>
               )}
-              <td
-                className={p.proxy && onNetwork ? "clickable" : undefined}
-                title={p.proxy && onNetwork ? t("net.current") : undefined}
-                onClick={() => p.proxy && onNetwork?.(p)}
-              >
-                {gw && (() => {
-                  const primaryNode = gw.primary_node_id ? subNodes?.get(gw.primary_node_id) : undefined;
-                  const landingNode = gw.landing_node_id ? subNodes?.get(gw.landing_node_id) : undefined;
-                  const gwExitIp = gwCheck?.exit?.ip ?? gw.expected_ip ?? landingNode?.exit_ip ?? primaryNode?.exit_ip;
-                  const gwExitCountry = gwCheck?.exit?.country ?? gw.expected_country ?? landingNode?.country_code ?? primaryNode?.country_code;
-                  const gwMs = gwCheck?.ms ?? primaryNode?.latency_ms ?? null;
-                  return (
-                    <div className="proxyCell">
-                      <div className="proxyLabelRow">
-                        {onCheckGatewayProfile && (
-                          <span className={`proxyCheck proxyCheck-${gwCheck?.status ?? "idle"}`} onClick={(e) => e.stopPropagation()}>
-                            <IconButton
-                              icon="probe"
-                              label={checkLabel}
-                              title={checkTitle}
-                              disabled={busy || gwCheck?.status === "pending"}
-                              onClick={() => onCheckGatewayProfile(p, gw)}
-                            />
-                          </span>
-                        )}
-                        <span className="proBadge accent">
-                          {gw.mode === "chain" ? pt("tbl.gwChainPrefix") : pt("tbl.gwPrefix")}
-                        </span>
-                        <div className="proxyLabel" title={primaryNode?.name ?? gw.routing_policy}>
-                          {primaryNode ? primaryNode.name : gw.routing_policy}
-                          {gw.mode === "chain" && landingNode ? ` → ${landingNode.name}` : ""}
-                        </div>
-                        {onEditProxy && canEdit && (
-                          <span className="proxyEdit" onClick={(e) => e.stopPropagation()}>
-                            <IconButton icon="pencil" label={t("px.edit")} disabled={busy} onClick={() => onEditProxy(p)} />
-                          </span>
-                        )}
-                      </div>
-                      {(gwExitCountry || gwExitIp || gwMs != null) && (
-                        <div className="muted small">
-                          {gwExitCountry && <><span className="flag">{flag(gwExitCountry)}</span> {gwExitCountry}</>}
-                          {gwExitCountry && gwExitIp && " · "}
-                          {gwExitIp && <span className="mono">{gwExitIp}</span>}
-                          {gwMs != null && <span className="proxyLatency">{gwMs} ms</span>}
-                        </div>
-                      )}
-                      {gwCheck?.status === "error" && (
-                        <div className="warn small" title={gwCheck.error}>{gwCheck.error ?? t("px.checkBad")}</div>
-                      )}
-                    </div>
-                  );
-                })()}
-                {p.proxy ? (
-                  <div className="proxyCell">
-                    <div className="proxyLabelRow">
-                      {onCheckProxy && canCheckProxy && (
-                        <span className={`proxyCheck proxyCheck-${check?.status ?? "idle"}`} onClick={(e) => e.stopPropagation()}>
-                          <IconButton
-                            icon="probe"
-                            label={checkLabel}
-                            title={checkTitle}
-                            disabled={busy || proxyAction?.status === "pending"}
-                            onClick={() => onCheckProxy(p)}
-                          />
-                        </span>
-                      )}
-                      {onRotateProxy && canRotateProxy && (
-                        <span className={`proxyRotate proxyRotate-${rotation?.status ?? "idle"}`} onClick={(e) => e.stopPropagation()}>
-                          <IconButton
-                            icon="refresh"
-                            label={rotationLabel}
-                            title={rotationTitle}
-                            disabled={busy || proxyAction?.status === "pending"}
-                            onClick={() => onRotateProxy(p)}
-                          />
-                        </span>
-                      )}
-                      <div className="proxyLabel" title={p.proxy.name}>
-                        {p.proxy.name || p.proxy.display}
-                      </div>
-                      {onEditProxy && canEdit && (
-                        <span className="proxyEdit" onClick={(e) => e.stopPropagation()}>
-                          <IconButton icon="pencil" label={t("px.edit")} disabled={busy} onClick={() => onEditProxy(p)} />
-                        </span>
-                      )}
-                    </div>
-                    {!exit?.country && !exit?.ip && canReveal && shared < 2 && !check && !rotation && (
-                      <div className="muted small">{t("row.proxyUnchecked")}</div>
-                    )}
-                    {(exit?.country || exit?.ip || !canReveal || shared >= 2 || check?.ms != null) && (
-                      <div className="muted small">
-                        {exit?.country && <><span className="flag">{flag(exit.country)}</span> {exit.country}</>}
-                        {exit?.country && exit?.ip && " · "}
-                        {exit?.ip && <span className="mono">{exit.ip}</span>}
-                        {check?.ms != null && <span className="proxyLatency">{check.ms} ms</span>}
-                        {!canReveal && <>{(exit?.country || exit?.ip) && " · "}{t("row.masked")}</>}
-                        {shared >= 2 && <span>{(exit?.country || exit?.ip || !canReveal) && " · "}{t("row.sharedExit", { n: shared })}</span>}
-                      </div>
-                    )}
-                    {check?.status === "pending" && check.afterRotation && <div className="muted small">{t("px.checking")}</div>}
-                    {check?.status === "error" && (
-                      <div className="warn small" title={check.error}>
-                        {t(check.errorCode === "noIp" ? "px.checkNoIp" : "px.checkBad")}
-                      </div>
-                    )}
-                    {rotation?.status === "error" && (
-                      <div className="warn small" title={rotation.error}>{rotation.error ?? t("px.rotateFailed")}</div>
-                    )}
-                  </div>
-                ) : !gw ? (
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <span className={p.allow_no_proxy ? "proBadge" : "proBadge warn"}>
-                      {p.allow_no_proxy ? pt("tbl.directBadge") : pt("tbl.noProxyBadge")}
-                    </span>
-                    {onEditProxy && canEdit && (
-                      <IconButton icon="pencil" label={t("px.edit")} disabled={busy} onClick={() => onEditProxy(p)} />
-                    )}
-                  </div>
-                ) : null}
+              <td className="netCol">
+                <NetworkChip
+                  p={p}
+                  running={open}
+                  gw={gw}
+                  primaryNode={gw?.primary_node_id ? subNodes?.get(gw.primary_node_id) : undefined}
+                  landingNode={gw?.landing_node_id ? subNodes?.get(gw.landing_node_id) : undefined}
+                  check={check}
+                  rotation={rotation}
+                  gwCheck={gwCheck}
+                  exit={exit}
+                  shared={shared}
+                  canReveal={canReveal}
+                  busy={busy}
+                  onEditWindow={
+                    canEdit
+                      ? () => {
+                          if (onEditTab) onEditTab(p, "General");
+                          else onEdit?.(p);
+                        }
+                      : undefined
+                  }
+                  onEditDevice={canEdit && onEditTab ? () => onEditTab(p, "Device") : undefined}
+                  onEdit={onEditProxy && canEdit ? () => onEditProxy(p) : undefined}
+                  onEditAccount={canEdit && onEditTab ? () => onEditTab(p, "Logins") : undefined}
+                  onCheck={
+                    p.proxy
+                      ? (onCheckProxy && canCheckProxy ? () => onCheckProxy(p) : undefined)
+                      : gw
+                        ? (onCheckGatewayProfile ? () => onCheckGatewayProfile(p, gw) : undefined)
+                        : (onCheckDirectProfile ? () => onCheckDirectProfile(p) : undefined)
+                  }
+                  onRotate={onRotateProxy && canRotateProxy ? () => onRotateProxy(p) : undefined}
+                  onDetail={p.proxy && onNetwork ? () => onNetwork(p) : undefined}
+                />
               </td>
               <td>
                 {/* A state, not an instruction.
@@ -622,56 +539,76 @@ export function ProfileTable({
                     rare and irreversible. The icons carry title and aria-label,
                     so the name is a hover away and a screen reader still gets
                     a word rather than a glyph. */}
-                {onShare && (p.origin === "local" || p.permissions.includes("manage_access")) && (
-                  <IconButton
-                    icon="lock"
-                    label={t("row.shareShort")}
-                    title={t("row.shareHint")}
-                    disabled={busy}
-                    onClick={() => onShare(p)}
-                  />
-                )}
-                {p.origin === "local" && onToggleGuardLock && (
-                  <IconButton
-                    icon="lock"
-                    label={lockedGuards?.get(p.id)?.locked ? pt("tbl.unlockBtn") : pt("tbl.lockBtn")}
-                    title={lockedGuards?.get(p.id)?.locked ? pt("tbl.unlockBtn") : pt("tbl.lockBtn")}
-                    disabled={busy}
-                    onClick={() => onToggleGuardLock(p, !!lockedGuards?.get(p.id)?.locked)}
-                  />
-                )}
-                {onExtensions && canEdit && (
-                  <IconButton icon="puzzle" label={t("ext.extensions")} disabled={busy} onClick={() => onExtensions(p)} />
-                )}
                 {onEdit && canEdit && (
                   <IconButton icon="pencil" label={t("row.edit")} disabled={busy} onClick={() => onEdit(p)} />
                 )}
-                {onClone && canEdit && (
-                  <IconButton icon="copy" label={t("bp.clone")} disabled={busy} onClick={() => onClone(p)} />
-                )}
-                {(p.proxy ? (onCheckProxy && canCheckProxy) : gw ? !!onCheckGatewayProfile : !!onCheckDirectProfile) && (
-                  <IconButton
-                    icon="probe"
-                    label={checkLabel}
-                    title={checkTitle}
-                    disabled={busy || proxyAction?.status === "pending" || gwCheck?.status === "pending"}
-                    onClick={() => {
-                      if (p.proxy && onCheckProxy) onCheckProxy(p);
-                      else if (gw && onCheckGatewayProfile) onCheckGatewayProfile(p, gw);
-                      else onCheckDirectProfile?.(p);
-                    }}
-                  />
-                )}
-                {onDelete && canDelete && (
-                  <IconButton
-                    icon="trash"
-                    danger
-                    label={t("row.delete")}
-                    title={open ? t("row.closeFirst") : t("row.delete")}
-                    disabled={busy || open}
-                    onClick={() => onDelete(p)}
-                  />
-                )}
+                {(() => {
+                  const menuItems: RowMenuItem[] = [];
+                  if (onShare && (p.origin === "local" || p.permissions.includes("manage_access"))) {
+                    menuItems.push({
+                      key: "share",
+                      icon: "lock",
+                      label: t("row.shareShort"),
+                      title: t("row.shareHint"),
+                      disabled: busy,
+                      onClick: () => onShare(p),
+                    });
+                  }
+                  if (p.origin === "local" && onToggleGuardLock) {
+                    const isLocked = !!lockedGuards?.get(p.id)?.locked;
+                    menuItems.push({
+                      key: "guardLock",
+                      icon: "lock",
+                      label: isLocked ? pt("tbl.unlockBtn") : pt("tbl.lockBtn"),
+                      disabled: busy,
+                      onClick: () => onToggleGuardLock(p, isLocked),
+                    });
+                  }
+                  if (onExtensions && canEdit) {
+                    menuItems.push({
+                      key: "extensions",
+                      icon: "puzzle",
+                      label: t("ext.extensions"),
+                      disabled: busy,
+                      onClick: () => onExtensions(p),
+                    });
+                  }
+                  if (onClone && canEdit) {
+                    menuItems.push({
+                      key: "clone",
+                      icon: "copy",
+                      label: t("bp.clone"),
+                      disabled: busy,
+                      onClick: () => onClone(p),
+                    });
+                  }
+                  if (p.proxy ? (onCheckProxy && canCheckProxy) : gw ? !!onCheckGatewayProfile : !!onCheckDirectProfile) {
+                    menuItems.push({
+                      key: "check",
+                      icon: "probe",
+                      label: checkLabel,
+                      title: checkTitle,
+                      disabled: busy || proxyAction?.status === "pending" || gwCheck?.status === "pending",
+                      onClick: () => {
+                        if (p.proxy && onCheckProxy) onCheckProxy(p);
+                        else if (gw && onCheckGatewayProfile) onCheckGatewayProfile(p, gw);
+                        else onCheckDirectProfile?.(p);
+                      },
+                    });
+                  }
+                  if (onDelete && canDelete) {
+                    menuItems.push({
+                      key: "delete",
+                      icon: "trash",
+                      danger: true,
+                      label: t("row.delete"),
+                      title: open ? t("row.closeFirst") : t("row.delete"),
+                      disabled: busy || open,
+                      onClick: () => onDelete(p),
+                    });
+                  }
+                  return <RowMenu label={pt("row.more")} items={menuItems} />;
+                })()}
                 </div>
               </td>
             </tr>

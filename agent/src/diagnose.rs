@@ -265,6 +265,7 @@ fn describe(u: &Upstream) -> String {
             format!("socks5 proxy {host}:{port}{}", if auth.is_some() { ", with credentials" } else { ", no credentials" })
         }
         Upstream::WireGuard(..) => "WireGuard tunnel".to_string(),
+        Upstream::Gateway { .. } => "sing-box window gateway".to_string(),
         Upstream::Direct => "no proxy: this machine's own address".to_string(),
     }
 }
@@ -272,6 +273,7 @@ fn describe(u: &Upstream) -> String {
 fn host_port(u: &Upstream) -> Option<(&str, u16)> {
     match u {
         Upstream::Http { host, port, .. } | Upstream::Socks5 { host, port, .. } => Some((host.as_str(), *port)),
+        Upstream::Gateway { port, .. } => Some(("127.0.0.1", *port)),
         Upstream::WireGuard(..) | Upstream::Direct => None,
     }
 }

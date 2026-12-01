@@ -152,7 +152,7 @@ pub fn effective(role: OrgRole, grant: Option<PermSet>) -> PermSet {
 ///
 /// This is the technical half of the "operator without secrets" model: the UI
 /// hiding a button is not a control, these flags are.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchRestrictions {
     /// Refuse to hand out the CDP WebSocket endpoint over the local API.
     pub deny_cdp: bool,
@@ -177,6 +177,16 @@ impl LaunchRestrictions {
             lock_data_export: !can_export,
             wipe_on_exit: !can_export,
             autofill_only: !can_reveal,
+        }
+    }
+
+    pub fn strictest() -> Self {
+        LaunchRestrictions {
+            deny_cdp: true,
+            lock_devtools: true,
+            lock_data_export: true,
+            wipe_on_exit: true,
+            autofill_only: true,
         }
     }
 }

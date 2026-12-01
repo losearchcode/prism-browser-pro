@@ -167,7 +167,7 @@ pub fn start(shared: Shared) {
 }
 
 async fn run(shared: &Shared) -> Result<PathBuf> {
-    let client = crate::client_net::build_http_client(std::time::Duration::from_secs(60 * 30))?;
+    let client = crate::client_net::build_http_client(std::time::Duration::from_secs(60 * 30)).await?;
 
     let (name, url) = newest_asset(&client).await?;
     tracing::info!(%name, "downloading the core");

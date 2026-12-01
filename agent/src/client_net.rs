@@ -12,8 +12,9 @@
 //!   mainland China or behind corporate proxies work out of the box.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -41,9 +42,11 @@ fn default_bypass_domains() -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientNetworkSettings {
-    /// `"system"` (default) | `"direct"` | `"custom"`
+    /// `"system"` (default) | `"direct"` | `"custom"` | `"builtin"`
     #[serde(default = "default_network_mode")]
     pub network_mode: String,
+    #[serde(default)]
+    pub builtin_node_id: Option<String>,
     /// Force HTTP/1.1 instead of HTTP/2 negotiation when system proxies misbehave.
     #[serde(default)]
     pub compat_mode: bool,
@@ -72,12 +75,16 @@ pub struct ClientNetworkSettings {
     /// Start embedded `mz-net-gateway` (sing-box) automatically when agent/UI launches.
     #[serde(default = "default_yes")]
     pub gateway_auto_start: bool,
+    /// Require Windows Filtering Platform (WFP) OS-level outbound block + loopback relay allowlist.
+    #[serde(default)]
+    pub strict_system_isolation: bool,
 }
 
 impl Default for ClientNetworkSettings {
     fn default() -> Self {
         Self {
             network_mode: default_network_mode(),
+            builtin_node_id: None,
             compat_mode: false,
             custom_proxy_kind: default_proxy_kind(),
             custom_proxy_host: String::new(),
@@ -89,6 +96,7 @@ impl Default for ClientNetworkSettings {
             ip_check_custom_url: String::new(),
             bypass_domains: default_bypass_domains(),
             gateway_auto_start: true,
+            strict_system_isolation: false,
         }
     }
 }
@@ -183,8 +191,10 @@ fn normalize_in_place(s: &mut ClientNetworkSettings) {
     s.network_mode = match s.network_mode.trim().to_ascii_lowercase().as_str() {
         "direct" => "direct".to_string(),
         "custom" => "custom".to_string(),
+        "builtin" => "builtin".to_string(),
         _ => "system".to_string(),
     };
+    s.builtin_node_id = s.builtin_node_id.take().map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
     s.custom_proxy_kind = match s.custom_proxy_kind.trim().to_ascii_lowercase().as_str() {
         "https" => "https".to_string(),
         "socks5" | "socks" | "socks5h" => "socks5".to_string(),
@@ -223,6 +233,9 @@ pub fn save(input: &ClientNetworkSettings) -> Result<ClientNetworkSettings> {
     let mut s = input.clone();
     normalize_in_place(&mut s);
 
+    if s.network_mode == "builtin" && s.builtin_node_id.is_none() {
+        bail!("请选择软件使用的内置代理节点");
+    }
     if s.network_mode == "custom" {
         if s.custom_proxy_host.is_empty() {
             bail!("自定义代理模式下请填写代理服务器地址");
@@ -230,7 +243,7 @@ pub fn save(input: &ClientNetworkSettings) -> Result<ClientNetworkSettings> {
         if s.custom_proxy_port == 0 {
             bail!("自定义代理模式下请填写有效的代理端口 (1-65535)");
         }
-    } else if !s.custom_proxy_host.is_empty() && s.custom_proxy_port == 0 {
+    } else if s.network_mode != "builtin" && !s.custom_proxy_host.is_empty() && s.custom_proxy_port == 0 {
         bail!("自定义代理端口无效 (1-65535)");
     }
 
@@ -577,7 +590,7 @@ pub fn domain_matches_bypass(host: &str, patterns: &[String]) -> bool {
 
 pub fn effective_proxy_url(s: &ClientNetworkSettings) -> Option<String> {
     match s.network_mode.as_str() {
-        "direct" => None,
+        "direct" | "builtin" => None,
         "custom" => {
             let host = s.custom_proxy_host.trim();
             if host.is_empty() || s.custom_proxy_port == 0 {
@@ -618,19 +631,60 @@ pub fn masked_proxy_display(proxy_url: &str) -> String {
     }
 }
 
-pub fn build_http_client_with(
+struct ClientGateway {
+    store: crate::store::Store,
+    manager: std::sync::Weak<crate::net_gateway::NetGatewayManager>,
+}
+
+static CLIENT_GATEWAY: OnceLock<ClientGateway> = OnceLock::new();
+pub(crate) static CLIENT_NETWORK_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn init_client_gateway(store: crate::store::Store, manager: &Arc<crate::net_gateway::NetGatewayManager>) {
+    let _ = CLIENT_GATEWAY.set(ClientGateway { store, manager: Arc::downgrade(manager) });
+}
+
+pub async fn builtin_proxy_url(s: &ClientNetworkSettings) -> Result<reqwest::Url> {
+    let _settings = CLIENT_NETWORK_CHANGE.lock().await;
+    let id = s.builtin_node_id.as_deref().context("请选择软件使用的内置代理节点")?;
+    let saved = current();
+    if saved.network_mode != "builtin" || saved.builtin_node_id.as_deref() != Some(id) {
+        bail!("请先保存内置代理设置");
+    }
+    let gateway = CLIENT_GATEWAY.get().context("内置代理网关未启动")?;
+    let node = gateway.store.subscription_node(id).await?
+        .filter(|node| !node.is_orphaned)
+        .context("内置代理节点已失效或被删除，请在网络设置中重新选择")?;
+    let outbound = serde_json::from_str(&node.outbound_json).context("内置代理节点配置无效")?;
+    gateway.manager.upgrade().context("内置代理网关未启动")?.client_proxy_url(outbound).await
+}
+
+pub async fn build_http_client_with(
     s: &ClientNetworkSettings,
     timeout: Duration,
+) -> Result<reqwest::Client> {
+    build_http_client_bound_to(s, timeout, None).await
+}
+
+async fn build_http_client_bound_to(
+    s: &ClientNetworkSettings,
+    timeout: Duration,
+    local_address: Option<IpAddr>,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         // Never borrow ambient OS proxy variables behind our back; we apply our
         // own configured/detected proxy explicitly with bypass list support.
         .no_proxy()
+        .local_address(local_address)
         .timeout(timeout)
         .user_agent(concat!("fury-agent/", env!("CARGO_PKG_VERSION")));
 
     if s.compat_mode {
         builder = builder.http1_only();
+    }
+
+    if s.network_mode == "builtin" {
+        let proxy = reqwest::Proxy::all(builtin_proxy_url(s).await?)?;
+        return builder.proxy(proxy).build().context("build sing-box client HTTP client");
     }
 
     if let Some(proxy_url) = effective_proxy_url(s) {
@@ -654,8 +708,8 @@ pub fn build_http_client_with(
     builder.build().context("build client HTTP client")
 }
 
-pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    build_http_client_with(&current(), timeout)
+pub async fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    build_http_client_with(&current(), timeout).await
 }
 
 /// Returns a normalized copy of `base` forced into `"direct"` mode while
@@ -667,13 +721,18 @@ pub fn direct_only_settings(base: &ClientNetworkSettings) -> ClientNetworkSettin
     direct
 }
 
-async fn probe_ip_via_settings(settings: &ClientNetworkSettings) -> LocalNetworkCheckResult {
+async fn probe_ip_via_settings(
+    settings: &ClientNetworkSettings,
+    local_address: Option<IpAddr>,
+) -> LocalNetworkCheckResult {
     let mut normalized = settings.clone();
     normalize_in_place(&mut normalized);
     let settings = normalized;
 
     let proxy_used = effective_proxy_url(&settings).map(|u| masked_proxy_display(&u));
-    let client = match build_http_client_with(&settings, Duration::from_secs(10)) {
+    // Local checks can try three providers per family under the desktop's 45-second deadline.
+    let timeout = Duration::from_secs(if local_address.is_some() { 6 } else { 10 });
+    let client = match build_http_client_bound_to(&settings, timeout, local_address).await {
         Ok(c) => c,
         Err(e) => {
             return LocalNetworkCheckResult {
@@ -803,13 +862,24 @@ async fn probe_ip_via_settings(settings: &ClientNetworkSettings) -> LocalNetwork
     }
 }
 
-/// Checks the real direct local network (always bypassing client system/custom proxies).
+/// Checks the direct local network, with IPv4 attempted before IPv6.
 pub async fn check_local_network(
     override_settings: Option<ClientNetworkSettings>,
 ) -> LocalNetworkCheckResult {
     let base = override_settings.unwrap_or_else(current);
     let direct_cfg = direct_only_settings(&base);
-    probe_ip_via_settings(&direct_cfg).await
+    let ipv4 = probe_ip_via_settings(&direct_cfg, Some(Ipv4Addr::UNSPECIFIED.into())).await;
+    if ipv4.ok {
+        return ipv4;
+    }
+
+    let mut ipv6 = probe_ip_via_settings(&direct_cfg, Some(Ipv6Addr::UNSPECIFIED.into())).await;
+    if !ipv6.ok {
+        let ipv4_error = ipv4.error.as_deref().unwrap_or("网络检测失败");
+        let ipv6_error = ipv6.error.as_deref().unwrap_or("网络检测失败");
+        ipv6.error = Some(format!("IPv4 检测失败（{ipv4_error}），IPv6 检测失败（{ipv6_error}）"));
+    }
+    ipv6
 }
 
 /// Checks client proxy connectivity and exit IP via system proxy or custom proxy.
@@ -820,6 +890,27 @@ pub async fn check_proxy_network(
     normalize_in_place(&mut settings);
 
     match settings.network_mode.as_str() {
+        "builtin" => {
+            let probe = probe_ip_via_settings(&settings, None).await;
+            ProxyNetworkCheckResult {
+                ok: probe.ok,
+                mode: probe.mode,
+                proxy_used: None,
+                source: Some("builtin".to_string()),
+                reachable: Some(probe.ok),
+                tcp_latency_ms: None,
+                channel: probe.channel,
+                ip: probe.ip,
+                country: probe.country,
+                country_code: probe.country_code,
+                city: probe.city,
+                timezone: probe.timezone,
+                org: probe.org,
+                latency_ms: probe.latency_ms,
+                error: probe.error,
+                system_proxy: None,
+            }
+        }
         "direct" => {
             let sys = detect_system_proxy();
             ProxyNetworkCheckResult {
@@ -920,7 +1011,7 @@ pub async fn check_proxy_network(
                 }
             };
 
-            let probe = probe_ip_via_settings(&settings).await;
+            let probe = probe_ip_via_settings(&settings, None).await;
             ProxyNetworkCheckResult {
                 ok: probe.ok,
                 mode: "custom".to_string(),
@@ -993,7 +1084,7 @@ pub async fn check_proxy_network(
                 };
             }
 
-            let probe = probe_ip_via_settings(&settings).await;
+            let probe = probe_ip_via_settings(&settings, None).await;
             let tcp_ms = sys.latency_ms;
             let source = sys.source.clone();
             ProxyNetworkCheckResult {
@@ -1074,6 +1165,7 @@ mod tests {
 
         let updated = save(&ClientNetworkSettings {
             network_mode: "custom".into(),
+            builtin_node_id: None,
             compat_mode: true,
             custom_proxy_kind: "socks5".into(),
             custom_proxy_host: "127.0.0.1".into(),
@@ -1085,11 +1177,13 @@ mod tests {
             ip_check_custom_url: String::new(),
             bypass_domains: vec!["localhost".into(), " *.corp.local ".into()],
             gateway_auto_start: false,
+            strict_system_isolation: true,
         })
         .unwrap();
 
         assert_eq!(updated.network_mode, "custom");
         assert!(!updated.gateway_auto_start);
+        assert!(updated.strict_system_isolation);
         assert_eq!(
             effective_proxy_url(&updated).as_deref(),
             Some("socks5h://user1:secret@127.0.0.1:10808")
@@ -1124,6 +1218,70 @@ mod tests {
         assert_eq!(effective_proxy_url(&direct), None);
         assert_eq!(direct.ip_check_channel, "ipinfo");
         assert!(direct.compat_mode);
+    }
+
+    #[tokio::test]
+    async fn local_network_check_prefers_ipv4_and_can_fall_back_to_ipv6() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (address, expected_ip) in [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), "192.0.2.7"),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), "2001:db8::7"),
+        ] {
+            let listener = match tokio::net::TcpListener::bind((address, 0)).await {
+                Ok(listener) => listener,
+                Err(error) if address.is_ipv6() && (
+                    matches!(error.kind(), std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported)
+                    || error.raw_os_error() == Some(10047)
+                ) => {
+                    eprintln!("IPv6 loopback unavailable: {error}");
+                    continue;
+                }
+                Err(error) => panic!("could not bind mock probe: {error}"),
+            };
+            let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+                let body = format!(r#"{{"ip":"{expected_ip}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let settings = ClientNetworkSettings {
+                network_mode: "direct".into(),
+                ip_check_channel: "custom".into(),
+                ip_check_custom_url: endpoint,
+                ..Default::default()
+            };
+
+            if address.is_ipv6() {
+                let ipv4 = probe_ip_via_settings(&settings, Some(Ipv4Addr::UNSPECIFIED.into())).await;
+                assert!(!ipv4.ok, "an IPv4-only probe reached the IPv6 endpoint");
+            }
+            let result = check_local_network(Some(settings)).await;
+            assert!(result.ok, "local probe failed: {:?}", result.error);
+            assert_eq!(result.ip.as_deref(), Some(expected_ip));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_mode_preserves_selection_and_requires_a_binding() {
+        let mut settings = ClientNetworkSettings {
+            network_mode: " Builtin ".into(),
+            builtin_node_id: Some(" mock-node ".into()),
+            ..Default::default()
+        };
+        normalize_in_place(&mut settings);
+        assert_eq!(settings.network_mode, "builtin");
+        assert_eq!(settings.builtin_node_id.as_deref(), Some("mock-node"));
+        assert!(effective_proxy_url(&settings).is_none());
+        settings.builtin_node_id = None;
+        assert!(build_http_client_with(&settings, Duration::from_secs(1)).await.is_err());
     }
 
     #[tokio::test]

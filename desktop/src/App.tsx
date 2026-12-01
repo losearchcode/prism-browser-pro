@@ -28,7 +28,7 @@ import { SubscriptionsView } from "./components/SubscriptionsView";
 import { KernelsView } from "./components/KernelsView";
 import { AnomalyLockDialog } from "./components/AnomalyLockDialog";
 import { Login } from "./components/Login";
-import { ProfileDialog } from "./components/ProfileDialog";
+import { ProfileDialog, type ProfileTab } from "./components/ProfileDialog";
 import { BulkProfiles } from "./components/BulkProfiles";
 import { Cookies } from "./components/Cookies";
 import { Extensions } from "./components/Extensions";
@@ -191,7 +191,7 @@ export function App() {
   }, []);
   const [editing, setEditing] = useState<Profile | null | undefined>(undefined);
   // The tab the profile dialog opens on; set only by the no-proxy refusal.
-  const [editTab, setEditTab] = useState<"Proxy" | undefined>(undefined);
+  const [editTab, setEditTab] = useState<ProfileTab | undefined>(undefined);
   // A launch refused for having no proxy: the bar then offers the way out
   // instead of describing where it is ("нашёл) неочевидно)))", 17.11.2026).
   const [noProxyFor, setNoProxyFor] = useState<Profile | null>(null);
@@ -1006,6 +1006,7 @@ export function App() {
 
   // Read once per render rather than reached for in three places in the JSX.
   const dl = shell?.core_download ?? null;
+  const coreRepair = shell?.core_integrity_status;
 
   return (
     <div className="app">
@@ -1204,7 +1205,9 @@ export function App() {
                       ? pt("app.netPillProxyOff")
                       : clientNet?.network_mode === "custom"
                         ? pt("net.modeCustom")
-                        : pt("app.netPillUnchecked")}
+                        : clientNet?.network_mode === "builtin"
+                          ? pt("net.modeBuiltin")
+                          : pt("app.netPillUnchecked")}
                 </span>
               </>
             )}
@@ -1375,25 +1378,30 @@ export function App() {
           <div className="notice warnBar" role="status">
             <div style={{ flex: 1 }}>
               <strong>
-                {shell.core_outdated
-                  ? t("app.coreOutdated", {
-                      have: shell.core_outdated.have.split(".")[0],
-                      need: String(shell.core_outdated.need),
-                    })
-                  : t("app.noCore")}
+                {coreRepair
+                  ? pt(coreRepair === "migration_required"
+                    ? "kern.migrationRequired" : "kern.corrupted")
+                  : shell.core_outdated
+                    ? t("app.coreOutdated", {
+                        have: shell.core_outdated.have.split(".")[0],
+                        need: String(shell.core_outdated.need),
+                      })
+                    : t("app.noCore")}
               </strong>
               <div className="muted" style={{ marginTop: "var(--s-1)" }}>
-                {dl?.running
-                  ? dl.total > 0
-                    ? t("app.coreDownloading", {
-                        done: Math.round(dl.downloaded / 1e6).toString(),
-                        total: Math.round(dl.total / 1e6).toString(),
-                      })
-                    : t("app.coreStarting")
-                  : (dl?.error ??
-                    (shell.core_outdated ? t("app.coreOutdatedHow") : null) ??
-                    shell.core_problem ??
-                    t("app.noCoreHow"))}
+                {coreRepair && shell.core_problem
+                  ? shell.core_problem
+                  : dl?.running
+                    ? dl.total > 0
+                      ? t("app.coreDownloading", {
+                          done: Math.round(dl.downloaded / 1e6).toString(),
+                          total: Math.round(dl.total / 1e6).toString(),
+                        })
+                      : t("app.coreStarting")
+                    : (dl?.error ??
+                      (shell.core_outdated ? t("app.coreOutdatedHow") : null) ??
+                      shell.core_problem ??
+                      t("app.noCoreHow"))}
               </div>
               {dl?.running && dl.total > 0 && (
                 <progress
@@ -1404,8 +1412,12 @@ export function App() {
               )}
             </div>
             <button
-              disabled={dl?.running || coreBusy}
+              disabled={!coreRepair && (dl?.running || coreBusy)}
               onClick={async () => {
+                if (coreRepair) {
+                  setView("kernels");
+                  return;
+                }
                 setCoreBusy(true);
                 try {
                   await api.downloadCore();
@@ -1421,7 +1433,11 @@ export function App() {
                 }
               }}
             >
-              {dl?.running ? t("app.coreDownloadingShort") : t("app.coreDownload")}
+              {coreRepair
+                ? pt("nav.kernels")
+                : dl?.running
+                  ? t("app.coreDownloadingShort")
+                  : t("app.coreDownload")}
             </button>
           </div>
         )}
@@ -1944,7 +1960,12 @@ export function App() {
                     <Icon name="probe" size={13} /> {pt("bar.checkProxies", { n: chosen.length })}
                   </button>
                 )}
-                {chosen.length >= 1 && chosen.every((p) => p.permissions.includes("launch")) && (
+                {chosen.length >= 1 &&
+                  chosen.every(
+                    (p) =>
+                      p.permissions.includes("launch") &&
+                      p.permissions.includes("export_cookies"),
+                  ) && (
                   <button disabled={busy} title={t("warm.why")} onClick={() => setWarmFor(chosen)}>
                     {t("warm.button", { n: chosen.length })}
                   </button>
@@ -1985,9 +2006,11 @@ export function App() {
                     <button disabled={busy} onClick={() => setBulk(chosen[0])}>
                       {t("bar.cloneOne")}
                     </button>
-                    <button disabled={busy} onClick={() => setCookiesFor(chosen[0])}>
-                      {t("bar.cookiesOne")}
-                    </button>
+                    {chosen[0].permissions.includes("export_cookies") && (
+                      <button disabled={busy} onClick={() => setCookiesFor(chosen[0])}>
+                        {t("bar.cookiesOne")}
+                      </button>
+                    )}
                   </>
                 )}
                 <button
@@ -2124,6 +2147,7 @@ export function App() {
               onStop={onStop}
               onEdit={(p) => { setEditTab(undefined); setEditing(p); }}
               onEditProxy={(p) => { setEditTab("Proxy"); setEditing(p); }}
+              onEditTab={(p, tab) => { setEditTab(tab); setEditing(p); }}
               onCheckProxy={checkProfileProxy}
               onRotateProxy={rotateProfileProxy}
               proxyActions={visibleProxyActions}

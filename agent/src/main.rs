@@ -64,6 +64,20 @@ use std::time::Duration;
 use fury_shared::fingerprint::samples;
 use relay::{Credentials, Relay, Upstream};
 
+pub(crate) fn app_version() -> &'static str {
+    match option_env!("PRISM_APP_VERSION") {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                trimmed
+            }
+        }
+        None => env!("CARGO_PKG_VERSION"),
+    }
+}
+
 /// The port for the local automation API, or `None` when it is off.
 ///
 /// `FURY_API_PORT=35000` turns it on; `0` and anything unparseable leave it
@@ -98,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!(before, after, "open-file limit");
             }
             let agent = ipc::Agent::new().await?;
+            agent.init_client_gateway();
             // Farming plans run whether or not a window is open. See farm.rs.
             agent.start_farming();
             // The exit check's geo database, fetched and kept fresh in the
@@ -195,7 +210,7 @@ async fn main() -> anyhow::Result<()> {
                    fury-agent install-core [file]\n      \
                      Install a downloaded core, or report the installed one.\n      \
                      Takes a .tar.xz, .tar.gz, .app or directory — not a URL.\n",
-                env!("CARGO_PKG_VERSION")
+                app_version()
             );
             Ok(())
         }
@@ -216,7 +231,7 @@ async fn cmd_relay(args: &[String]) -> anyhow::Result<()> {
     let upstream = parse_upstream(url)?;
     tracing::info!(?upstream, "starting relay");
 
-    let relay = Relay::new(upstream);
+    let relay = Relay::new(upstream).with_auth(crate::relay::RelayAuth::allow_all_local());
     let start = relay.start_url();
     let (bound, handle) = relay.serve(port).await?;
     tracing::info!(
@@ -227,7 +242,7 @@ async fn cmd_relay(args: &[String]) -> anyhow::Result<()> {
 
     // Kill-switch note: if the upstream dies, sessions fail closed. The relay
     // stays up so the browser keeps failing rather than silently going direct.
-    handle.await?;
+    handle.wait().await?;
     Ok(())
 }
 
@@ -262,11 +277,13 @@ async fn cmd_launch(args: &[String]) -> anyhow::Result<()> {
     // Start the exit first. The timezone a profile reports has to match where it
     // actually leaves the network (docs/05), so the proxy has to exist before
     // the config is derived, not after.
+    let mut protect_proxy_route = false;
     let relay = match opt("--proxy") {
         Some(url) => {
             let upstream = parse_upstream(&url)?;
+            protect_proxy_route = !matches!(&upstream, Upstream::Direct);
             tracing::info!(?upstream, "starting relay");
-            let relay = Relay::new(upstream);
+            let relay = Relay::new(upstream).with_auth(crate::relay::RelayAuth::profile_only());
             let start_page = relay.start_url();
             let (port, handle) = relay.serve(0).await?;
             Some((port, handle, start_page))
@@ -424,6 +441,7 @@ async fn cmd_launch(args: &[String]) -> anyhow::Result<()> {
         user_data_dir: &profile_dir,
         config: &config,
         relay_port,
+        protect_proxy_route,
         // The CLI launch takes a persona file rather than a stored profile, so
         // there is no profile whose extensions these would be: --extension
         // names unpacked directories by hand, for seeing one run under a
@@ -448,9 +466,17 @@ async fn cmd_launch(args: &[String]) -> anyhow::Result<()> {
         background: args.iter().any(|a| a == "--background"),
         headless: false,
         launch_prefs: None,
+        runtime_tmp_dir: None,
     };
 
     let mut child = launcher::spawn(&spec)?;
+    if let Some((_, ref handle, _)) = relay {
+        if let Err(e) = handle.authorize_browser(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    }
     tracing::info!(
         pid = child.id(),
         persona = %persona.id,
@@ -463,6 +489,10 @@ async fn cmd_launch(args: &[String]) -> anyhow::Result<()> {
     );
 
     let status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    if let Some((_, ref handle, _)) = relay {
+        handle.shutdown();
+        handle.terminate_browser_job();
+    }
     tracing::info!(?status, "core exited");
     Ok(())
 }

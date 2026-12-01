@@ -334,7 +334,7 @@ pub async fn handle(backend: &Backend, msg: Value) -> Option<Value> {
             ok(json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "fury", "title": "Fury", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "fury", "title": "Fury", "version": crate::app_version() },
                 "instructions": instructions(),
             }))
         }

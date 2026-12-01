@@ -48,6 +48,9 @@ func BuildBoxConfigJSON(listenPort int, username, password string, req model.Bin
 	if len(req.PrimaryOutbound) == 0 {
 		return nil, errors.New("primary_outbound is required")
 	}
+	if !isProxyOutbound(req.PrimaryOutbound) {
+		return nil, errors.New("primary_outbound must be a proxy node")
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
@@ -60,6 +63,9 @@ func BuildBoxConfigJSON(listenPort int, username, password string, req model.Bin
 	case "chain":
 		if len(req.LandingOutbound) == 0 {
 			return nil, errors.New("landing_outbound is required for chain mode")
+		}
+		if !isProxyOutbound(req.LandingOutbound) {
+			return nil, errors.New("landing_outbound must be a proxy node")
 		}
 		relay := cloneOutbound(req.PrimaryOutbound, "relay")
 		delete(relay, "detour")
@@ -251,6 +257,48 @@ func StartEphemeralNodeBox(outbound map[string]any, disableRemoteDNS bool) (int,
 		cancel()
 	}
 	return port, user, pass, cleanup, nil
+}
+
+// StartEphemeralBindBox starts an isolated temporary sing-box listener for validating
+// a candidate BindRequest (single node, chain, routing policy, DNS) before committing.
+func StartEphemeralBindBox(req model.BindRequest) (int, string, string, func(), error) {
+	port, err := AllocatePort()
+	if err != nil {
+		return 0, "", "", nil, err
+	}
+	user, err := RandomHex(8)
+	if err != nil {
+		return 0, "", "", nil, err
+	}
+	pass, err := RandomHex(16)
+	if err != nil {
+		return 0, "", "", nil, err
+	}
+
+	raw, err := BuildBoxConfigJSON(port, user, pass, req)
+	if err != nil {
+		return 0, "", "", nil, err
+	}
+
+	instance, cancel, err := StartBoxFromConfig(raw)
+	if err != nil {
+		return 0, "", "", nil, err
+	}
+	cleanup := func() {
+		_ = instance.Close()
+		cancel()
+	}
+	return port, user, pass, cleanup, nil
+}
+
+func isProxyOutbound(outbound map[string]any) bool {
+	typ, _ := outbound["type"].(string)
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "", "direct", "block", "dns", "selector", "urltest":
+		return false
+	default:
+		return true
+	}
 }
 
 func cloneOutbound(src map[string]any, tag string) map[string]any {

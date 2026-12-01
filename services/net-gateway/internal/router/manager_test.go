@@ -199,6 +199,19 @@ func TestPerProfileIsolationHotSwitchAndFailClosed(t *testing.T) {
 		t.Fatalf("expected wrong credentials to be rejected")
 	}
 
+	// Losing an upstream must not send the request directly or via the other profile.
+	closeP1()
+	beforeB = hitsB()
+	if body, err := readBody(c1); err == nil && body == "echo-ok" {
+		t.Fatal("prof-1 reached the destination after its upstream stopped")
+	}
+	if hitsB() != beforeB {
+		t.Fatal("prof-1 sent traffic through prof-2's upstream")
+	}
+	if body, err := readBody(c2); err != nil || body != "echo-ok" {
+		t.Fatalf("prof-2 interrupted by prof-1 upstream failure: %q, %v", body, err)
+	}
+
 	// HotSwitch prof-1 to proxy-B on the same port; prof-2 remains unaffected
 	sw, err := mgr.HotSwitch("prof-1", model.SwitchRequest{
 		Mode: "direct_node",

@@ -143,6 +143,122 @@ pub fn profile_dir(profile_id: &str) -> PathBuf {
     data_dir().join("profiles").join(profile_id)
 }
 
+/// Checks whether a filesystem metadata entry is a symlink or Windows reparse point.
+pub fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Root directory for ephemeral per-launch browser temp directories (never synced in profile bundles).
+pub fn runtime_tmp_root() -> PathBuf {
+    data_dir().join("runtime-tmp")
+}
+
+fn validate_runtime_profile_id(profile_id: &str) -> std::io::Result<()> {
+    let trimmed = profile_id.trim();
+    let mut comps = std::path::Path::new(trimmed).components();
+    let ok = match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {
+            !trimmed.is_empty()
+                && !trimmed.contains(['/', '\\', ':', '\0'])
+                && !trimmed.ends_with([' ', '.'])
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid profile id for runtime tmp dir: {profile_id:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Owns the temporary directory for one browser launch.
+pub struct RuntimeTmpDir {
+    path: PathBuf,
+}
+
+impl RuntimeTmpDir {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for RuntimeTmpDir {
+    fn drop(&mut self) {
+        let Some(root) = self.path.parent() else {
+            return;
+        };
+        if std::fs::symlink_metadata(root)
+            .is_ok_and(|meta| meta.is_dir() && !is_reparse_or_symlink(&meta))
+            && std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| meta.is_dir() && !is_reparse_or_symlink(&meta))
+        {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Prepares a clean, owner-only runtime temp directory outside the synced profile folder.
+pub fn prepare_runtime_tmp_dir(profile_id: &str) -> std::io::Result<RuntimeTmpDir> {
+    validate_runtime_profile_id(profile_id)?;
+    let root = runtime_tmp_root();
+    std::fs::create_dir_all(&root)?;
+    let meta = std::fs::symlink_metadata(&root)?;
+    if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "runtime-tmp root must be a real directory",
+        ));
+    }
+    fury_platform::perms::owner_only_dir(&root)?;
+
+    // Windows background transfers may keep files from an earlier launch open
+    // after the browser exits. Each launch owns a new directory.
+    let dir = root.join(uuid::Uuid::now_v7().to_string());
+    std::fs::create_dir(&dir)?;
+    let runtime = RuntimeTmpDir { path: dir };
+    fury_platform::perms::owner_only_dir(runtime.path())?;
+    Ok(runtime)
+}
+
+/// Removes any leftover runtime temp subdirectories when the agent starts with no browsers running.
+pub fn cleanup_orphan_runtime_tmp_dirs() {
+    let root = runtime_tmp_root();
+    let Ok(meta) = std::fs::symlink_metadata(&root) else {
+        return;
+    };
+    if is_reparse_or_symlink(&meta) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(em) = std::fs::symlink_metadata(&p) {
+            if is_reparse_or_symlink(&em) {
+                let _ = std::fs::remove_file(&p);
+            } else if em.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 /// Where named blocklists are kept.
 ///
 /// Files rather than database rows. A published list is a hundred thousand
@@ -240,6 +356,53 @@ pub fn log_file() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_temp_file_from_a_previous_launch_does_not_block_the_next_launch() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var_os("FURY_HOME");
+        let scratch = std::env::temp_dir().join(format!("fury-runtime-test-{}", uuid::Uuid::now_v7()));
+        unsafe { std::env::set_var("FURY_HOME", &scratch) };
+
+        let profile_id = "profile-with-old-download";
+        let legacy_dir = runtime_tmp_root().join(profile_id);
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        fury_platform::perms::owner_only_dir(&legacy_dir).unwrap();
+        let locked_path = legacy_dir.join("previous-download.tmp");
+        let locked = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, without delete sharing.
+            .open(&locked_path)
+            .unwrap();
+        assert_eq!(std::fs::remove_file(&locked_path).unwrap_err().raw_os_error(), Some(32));
+
+        let first = prepare_runtime_tmp_dir(profile_id).unwrap();
+        let second = prepare_runtime_tmp_dir(profile_id).unwrap();
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        assert_ne!(first_path, second_path);
+        assert!(locked_path.is_file());
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second_path.is_dir());
+        drop(second);
+        assert!(!second_path.exists());
+        drop(locked);
+        cleanup_orphan_runtime_tmp_dirs();
+        assert!(!legacy_dir.exists());
+
+        unsafe {
+            match old_home {
+                Some(value) => std::env::set_var("FURY_HOME", value),
+                None => std::env::remove_var("FURY_HOME"),
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
 
     // The address itself is tested in fury_platform::dirs, which is now the
     // only place that computes it.

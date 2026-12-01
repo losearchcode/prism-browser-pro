@@ -49,10 +49,15 @@ pub mod process;
 pub mod tree;
 #[cfg(windows)]
 pub mod version;
+pub mod wfp;
 
 pub use carrier::Carrier;
 pub use dirs::{data_dir, ipc_endpoint, short_tag};
 pub use fdlimit::{is_out_of_descriptors, raise_fd_limit};
 pub use ipc::{Endpoint, Listener, Stream};
-pub use process::ask_to_close;
+pub use process::{
+    ask_to_close, current_process_privilege, inspect_pid_privilege, spawn_unprivileged,
+    ManagedChild, ProcessPrivilegeInfo, SpawnOptions,
+};
 pub use tree::copy_tree;
+pub use wfp::{WfpAvailability, WfpPolicyManager};

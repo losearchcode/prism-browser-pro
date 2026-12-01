@@ -220,7 +220,10 @@ const SKIP_COMPONENTS: &[&str] = &[
     // launches (widevine.rs, from 10.10.2026): about 19 MB, and Google's
     // licensed binary from this machine's Chrome, which must not travel to
     // the server or to a teammate. Their agent puts their own copy in.
+    // Binary from this machine's Chrome, which must not travel to the server.
     "WidevineCdm",
+    // Legacy per-profile runtime temp directory, now kept outside the synced profile root.
+    "tmp",
 ];
 
 /// Caches. Not account state, and not worth carrying between machines.
@@ -331,8 +334,14 @@ pub struct Swap {
 pub fn pack_with(profile_dir: &Path, sealer: &Sealer<'_>, swaps: &[Swap]) -> anyhow::Result<Sealed> {
     let mut archive = tar::Builder::new(Vec::new());
     let mut used = vec![false; swaps.len()];
-    if profile_dir.exists() {
-        append_dir(&mut archive, profile_dir, profile_dir, swaps, &mut used)?;
+    if let Ok(meta) = std::fs::symlink_metadata(profile_dir) {
+        if crate::paths::is_reparse_or_symlink(&meta) {
+            anyhow::bail!("refusing to pack profile directory that is a symlink or reparse point");
+        }
+        if meta.is_dir() {
+            let canon_root = std::fs::canonicalize(profile_dir)?;
+            append_dir(&mut archive, profile_dir, &canon_root, profile_dir, swaps, &mut used)?;
+        }
     }
     for (swap, used) in swaps.iter().zip(&used) {
         if let (false, Some(from)) = (*used, swap.from.as_ref()) {
@@ -375,6 +384,83 @@ pub fn pack_with(profile_dir: &Path, sealer: &Sealer<'_>, swaps: &[Swap]) -> any
     })
 }
 
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let base = seg.split('.').next().unwrap_or("");
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+pub(crate) fn validate_bundle_rel_path(raw: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let raw_str = raw.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF-8 path in bundle"))?;
+    if raw_str.contains('\0')
+        || raw_str.contains(':')
+        || raw_str.starts_with('/')
+        || raw_str.starts_with('\\')
+    {
+        anyhow::bail!("the bundle contains an unsafe path prefix or drive marker: {raw_str}");
+    }
+
+    let mut clean = std::path::PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                let s = part
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF-8 segment in bundle"))?;
+                if s.is_empty()
+                    || s.contains(['/', '\\', ':', '\0'])
+                    || s.ends_with([' ', '.'])
+                    || is_windows_reserved_name(s)
+                {
+                    anyhow::bail!("the bundle contains a reserved or malformed path component: {s}");
+                }
+                clean.push(s);
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                anyhow::bail!("the bundle contains a path that escapes its directory: {raw_str}");
+            }
+        }
+    }
+    Ok(clean)
+}
+
+pub(crate) fn ensure_no_reparse_in_tree(root: &Path, rel: &Path) -> anyhow::Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if crate::paths::is_reparse_or_symlink(&meta) {
+                    anyhow::bail!("unsafe symlink or reparse point encountered: {}", cur.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+struct TempDirGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 pub fn unpack(
     sealed: &[u8],
     wrapped_key: &str,
@@ -401,28 +487,89 @@ pub fn unpack(
     let mut tar_bytes = Vec::new();
     gz.read_to_end(&mut tar_bytes)?;
 
-    std::fs::create_dir_all(dest)?;
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if crate::paths::is_reparse_or_symlink(&meta) {
+            anyhow::bail!("destination profile directory is a symlink or reparse point");
+        }
+    }
+    let parent_dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent_dir)?;
+
+    let rand_id = format!("{:016x}", rand::random::<u64>());
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("profile");
+    let staging_path = parent_dir.join(format!(".unpack-{base_name}-{rand_id}"));
+    let backup_path = parent_dir.join(format!(".unpack-bak-{base_name}-{rand_id}"));
+    std::fs::create_dir_all(&staging_path)?;
+    let mut staging_guard = TempDirGuard {
+        path: staging_path.clone(),
+        armed: true,
+    };
+
     let mut written = 0usize;
     for entry in tar::Archive::new(tar_bytes.as_slice()).entries()? {
         let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
-        // A crafted archive with ../.. is the classic way to write outside the
-        // destination, and a bundle is exactly the kind of thing that arrives
-        // from somewhere else.
-        if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            anyhow::bail!("the bundle contains a path that escapes its directory");
-        }
-        if !entry.header().entry_type().is_file() {
+        let etype = entry.header().entry_type();
+        if etype.is_pax_global_extensions()
+            || etype.is_pax_local_extensions()
+            || etype.is_gnu_longname()
+            || etype.is_gnu_longlink()
+        {
             continue;
         }
-        let target = dest.join(&path);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+        if !etype.is_file() && !etype.is_dir() {
+            anyhow::bail!("the bundle contains a forbidden link or special entry type");
         }
+
+        let raw_path = entry.path()?.to_path_buf();
+        let rel = validate_bundle_rel_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            if etype.is_dir() {
+                continue;
+            }
+            anyhow::bail!("the bundle contains an empty file path");
+        }
+        if rel.components().next().and_then(|c| c.as_os_str().to_str()) == Some("tmp") {
+            continue;
+        }
+
+        let target = staging_path.join(&rel);
+        if etype.is_dir() {
+            ensure_no_reparse_in_tree(&staging_path, &rel)?;
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+
+        if let Some(rel_parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_no_reparse_in_tree(&staging_path, rel_parent)?;
+            std::fs::create_dir_all(staging_path.join(rel_parent))?;
+        }
+        ensure_no_reparse_in_tree(&staging_path, &rel)?;
+
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
         std::fs::write(&target, &buf)?;
         written += 1;
+    }
+
+    let had_existing = std::fs::symlink_metadata(dest).is_ok();
+    if had_existing {
+        std::fs::rename(dest, &backup_path)?;
+    }
+    if let Err(e) = std::fs::rename(&staging_path, dest) {
+        if had_existing && std::fs::symlink_metadata(&backup_path).is_ok() {
+            let _ = std::fs::rename(&backup_path, dest);
+        }
+        return Err(e.into());
+    }
+    staging_guard.armed = false;
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup_path);
     }
     Ok(written)
 }
@@ -430,6 +577,7 @@ pub fn unpack(
 fn append_dir<W: Write>(
     archive: &mut tar::Builder<W>,
     root: &Path,
+    canon_root: &Path,
     dir: &Path,
     swaps: &[Swap],
     used: &mut [bool],
@@ -437,6 +585,11 @@ fn append_dir<W: Write>(
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if crate::paths::is_reparse_or_symlink(&meta) {
+            tracing::warn!(path = %path.display(), "skipping symlink/reparse point during bundle pack");
+            continue;
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if SKIP.iter().any(|s| *s == name) || SKIP_CACHES.iter().any(|s| *s == name) {
@@ -452,9 +605,9 @@ fn append_dir<W: Write>(
         if dir == root && name.ends_with(".bdic") {
             continue;
         }
-        if path.is_dir() {
-            append_dir(archive, root, &path, swaps, used)?;
-        } else if path.is_file() {
+        if meta.is_dir() {
+            append_dir(archive, root, canon_root, &path, swaps, used)?;
+        } else if meta.is_file() {
             let rel = path.strip_prefix(root)?;
             let source = match swaps.iter().position(|s| s.path == rel) {
                 Some(i) => {
@@ -464,7 +617,13 @@ fn append_dir<W: Write>(
                         None => continue,
                     }
                 }
-                None => path.as_path(),
+                None => {
+                    let canon = std::fs::canonicalize(&path)?;
+                    if !canon.starts_with(canon_root) {
+                        anyhow::bail!("refusing to pack file outside profile root: {}", path.display());
+                    }
+                    path.as_path()
+                }
             };
             let mut file = std::fs::File::open(source)?;
             archive.append_file(rel, &mut file)?;
@@ -804,5 +963,124 @@ mod tests {
         std::fs::write(src.join("Cookies"), b"secret").unwrap();
         let err = pack(&src, &Sealer::Machine(&none)).unwrap_err();
         assert!(err.to_string().contains("carries its own key"), "{err}");
+    }
+
+    fn seal_raw_tar(tar_bytes: &[u8], key: &[u8; 32]) -> Sealed {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(tar_bytes).unwrap();
+        let compressed = gz.finish().unwrap();
+        let nonce: [u8; NONCE_LEN] = rand::random();
+        let sealed = XChaCha20Poly1305::new(key.into())
+            .encrypt(XNonce::from_slice(&nonce), compressed.as_ref())
+            .unwrap();
+        let mut bytes = Vec::with_capacity(MAGIC.len() + NONCE_LEN + sealed.len());
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(&sealed);
+        Sealed {
+            sha256: hex(&Sha256::digest(&bytes)),
+            bytes,
+            wrapped_key: Sealer::Shared { key: *key, vault: None }.seal(&hex(key)),
+        }
+    }
+
+    fn raw_tar_with_path(raw_name: &[u8], entry_type: tar::EntryType, data: &[u8]) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(entry_type);
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        let bytes = h.as_mut_bytes();
+        bytes[0..100].fill(0);
+        let len = raw_name.len().min(99);
+        bytes[0..len].copy_from_slice(&raw_name[..len]);
+        h.set_cksum();
+
+        let mut tar_bytes = h.as_bytes().to_vec();
+        tar_bytes.extend_from_slice(data);
+        while tar_bytes.len() % 512 != 0 {
+            tar_bytes.push(0);
+        }
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+        tar_bytes
+    }
+
+    #[test]
+    fn unpack_rejects_traversal_drive_ads_and_preserves_existing_profile() {
+        let key = [11u8; 32];
+        let sealer = Sealer::Shared { key, vault: None };
+        let dest = dir("existing-intact");
+        std::fs::create_dir_all(dest.join("Default")).unwrap();
+        std::fs::write(dest.join("Default/Cookies"), b"keep-me").unwrap();
+
+        let malicious_cases: &[(&[u8], tar::EntryType)] = &[
+            (b"../escape.txt", tar::EntryType::Regular),
+            (br"C:\Windows\evil.txt", tar::EntryType::Regular),
+            (br"\rooted.txt", tar::EntryType::Regular),
+            (b"Default/CON.txt", tar::EntryType::Regular),
+            (b"Default/file.txt:ads", tar::EntryType::Regular),
+            (b"Default/link", tar::EntryType::Symlink),
+            (b"Default/hardlink", tar::EntryType::Link),
+        ];
+
+        for (raw_name, etype) in malicious_cases {
+            let tar = raw_tar_with_path(raw_name, *etype, b"evil");
+            let sealed = seal_raw_tar(&tar, &key);
+            let res = unpack(&sealed.bytes, &sealed.wrapped_key, &sealer, &dest);
+            assert!(
+                res.is_err(),
+                "expected rejection for {:?}",
+                String::from_utf8_lossy(raw_name)
+            );
+            assert_eq!(
+                std::fs::read(dest.join("Default/Cookies")).unwrap(),
+                b"keep-me",
+                "existing profile modified on failed unpack"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_and_unpack_exclude_runtime_tmp_and_accept_legacy_dot_paths() {
+        let key = [12u8; 32];
+        let sealer = Sealer::Shared { key, vault: None };
+        let src = dir("pack-tmp-src");
+        std::fs::create_dir_all(src.join("Default")).unwrap();
+        std::fs::create_dir_all(src.join("tmp")).unwrap();
+        std::fs::write(src.join("Default/Cookies"), b"ok").unwrap();
+        std::fs::write(src.join("tmp/stale.tmp"), b"stale").unwrap();
+
+        let sealed = pack(&src, &sealer).unwrap();
+        let out = dir("pack-tmp-out");
+        let n = unpack(&sealed.bytes, &sealed.wrapped_key, &sealer, &out).unwrap();
+        assert_eq!(n, 1);
+        assert!(out.join("Default/Cookies").exists());
+        assert!(!out.join("tmp").exists());
+
+        // Legacy archive containing `./Default/Prefs` and `tmp/old.dat` succeeds while skipping `tmp`.
+        let mut tb = tar::Builder::new(Vec::new());
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(2);
+        h1.set_mode(0o644);
+        let b1 = h1.as_mut_bytes();
+        b1[0..100].fill(0);
+        b1[0..15].copy_from_slice(b"./Default/Prefs");
+        h1.set_cksum();
+        tb.append(&h1, b"{}".as_slice()).unwrap();
+
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(3);
+        h2.set_mode(0o644);
+        let b2 = h2.as_mut_bytes();
+        b2[0..100].fill(0);
+        b2[0..11].copy_from_slice(b"tmp/old.dat");
+        h2.set_cksum();
+        tb.append(&h2, b"old".as_slice()).unwrap();
+
+        let legacy_sealed = seal_raw_tar(&tb.into_inner().unwrap(), &key);
+        let legacy_out = dir("legacy-out");
+        let m = unpack(&legacy_sealed.bytes, &legacy_sealed.wrapped_key, &sealer, &legacy_out).unwrap();
+        assert_eq!(m, 1);
+        assert!(legacy_out.join("Default/Prefs").exists());
+        assert!(!legacy_out.join("tmp").exists());
     }
 }

@@ -12,16 +12,28 @@
 //! in the arguments.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use fury_platform::Carrier;
 
 use fury_shared::rbac::LaunchRestrictions;
 
+pub(crate) const PROXY_ENV_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     #[error("fingerprint config is inconsistent and would be a detection signal:\n{0}")]
     Inconsistent(String),
+    #[error("invalid launch argument or URL: {0}")]
+    InvalidArgs(String),
     #[error("core binary not found at {0}")]
     CoreMissing(PathBuf),
     #[error(transparent)]
@@ -44,6 +56,7 @@ pub struct LaunchSpec<'a> {
     /// pinned by `core_config_covers_every_key_the_core_reads` in shared-rs.
     pub config: &'a serde_json::Value,
     pub relay_port: u16,
+    pub protect_proxy_route: bool,
     pub restrictions: LaunchRestrictions,
     pub start_urls: &'a [String],
     /// Unpacked extension directories to load, already installed by `ext`.
@@ -104,6 +117,118 @@ pub struct LaunchSpec<'a> {
     pub dock_name: Option<(&'a str, &'a str)>,
     /// RoxyBrowser-style window geometry and startup behavior preferences.
     pub launch_prefs: Option<&'a fury_shared::overrides::LaunchPrefs>,
+    /// Dedicated local runtime temp directory outside the synced profile root.
+    pub runtime_tmp_dir: Option<&'a Path>,
+}
+
+/// Validates that a user-configured startup URL is strictly an HTTP(S) URL and
+/// cannot be interpreted as a command-line switch by Chromium or Gecko.
+pub fn validate_http_start_url(raw: &str) -> Result<String, LaunchError> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.starts_with('-')
+        || s.starts_with('/')
+        || s.chars().any(char::is_control)
+    {
+        return Err(LaunchError::InvalidArgs(format!("unsafe start URL: {raw:?}")));
+    }
+    let parsed = reqwest::Url::parse(s)
+        .map_err(|e| LaunchError::InvalidArgs(format!("invalid start URL {s:?}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(LaunchError::InvalidArgs(format!(
+            "only http/https URLs with host are allowed: {s:?}"
+        )));
+    }
+    Ok(s.to_string())
+}
+
+fn validate_chromium_start_url(raw: &str) -> Result<String, LaunchError> {
+    if raw.trim() == "about:blank" {
+        return Ok("about:blank".to_string());
+    }
+    validate_http_start_url(raw)
+}
+
+/// Validates extra launch arguments against a strict normalized allowlist so
+/// proxy, DNS, sandbox, data-dir, extension, or CDP overrides are never accepted.
+pub fn validate_extra_arg(raw: &str) -> Result<String, LaunchError> {
+    let s = raw.trim();
+    if s.is_empty()
+        || !s.starts_with("--")
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(LaunchError::InvalidArgs(format!("disallowed launch flag: {raw:?}")));
+    }
+    let (flag_part, val_part) = match s.split_once('=') {
+        Some((k, v)) => (k.to_ascii_lowercase(), Some(v)),
+        None => (s.to_ascii_lowercase(), None),
+    };
+    const BOOL_ALLOWLIST: &[&str] = &[
+        "--force-dark-mode",
+        "--disable-notifications",
+        "--disable-gpu",
+        "--disable-gpu-compositing",
+        "--disable-software-rasterizer",
+        "--disable-smooth-scrolling",
+        "--disable-translate",
+        "--hide-scrollbars",
+        "--mute-audio",
+        "--start-maximized",
+        "--start-fullscreen",
+        "--incognito",
+    ];
+    if BOOL_ALLOWLIST.contains(&flag_part.as_str()) {
+        if val_part.is_some() {
+            return Err(LaunchError::InvalidArgs(format!(
+                "flag {flag_part} does not accept a value"
+            )));
+        }
+        return Ok(flag_part);
+    }
+    match (flag_part.as_str(), val_part) {
+        ("--force-device-scale-factor", Some(v)) => {
+            let scale: f64 = v
+                .parse()
+                .map_err(|_| LaunchError::InvalidArgs(format!("invalid scale factor: {s:?}")))?;
+            if !scale.is_finite() || !(0.5..=4.0).contains(&scale) {
+                return Err(LaunchError::InvalidArgs(format!("scale out of range: {s:?}")));
+            }
+            Ok(format!("{flag_part}={v}"))
+        }
+        ("--window-size", Some(v)) => {
+            let (w_s, h_s) = v
+                .split_once(',')
+                .ok_or_else(|| LaunchError::InvalidArgs(format!("invalid window-size: {s:?}")))?;
+            let w: u32 = w_s
+                .parse()
+                .map_err(|_| LaunchError::InvalidArgs(format!("invalid window-size width: {s:?}")))?;
+            let h: u32 = h_s
+                .parse()
+                .map_err(|_| LaunchError::InvalidArgs(format!("invalid window-size height: {s:?}")))?;
+            if !(100..=7680).contains(&w) || !(100..=7680).contains(&h) {
+                return Err(LaunchError::InvalidArgs(format!("window-size out of range: {s:?}")));
+            }
+            Ok(format!("{flag_part}={w},{h}"))
+        }
+        ("--window-position", Some(v)) => {
+            let (x_s, y_s) = v
+                .split_once(',')
+                .ok_or_else(|| LaunchError::InvalidArgs(format!("invalid window-position: {s:?}")))?;
+            let x: i32 = x_s
+                .parse()
+                .map_err(|_| LaunchError::InvalidArgs(format!("invalid window-position x: {s:?}")))?;
+            let y: i32 = y_s
+                .parse()
+                .map_err(|_| LaunchError::InvalidArgs(format!("invalid window-position y: {s:?}")))?;
+            if !(-7680..=7680).contains(&x) || !(-7680..=7680).contains(&y) {
+                return Err(LaunchError::InvalidArgs(format!("window-position out of range: {s:?}")));
+            }
+            Ok(format!("{flag_part}={x},{y}"))
+        }
+        _ => Err(LaunchError::InvalidArgs(format!(
+            "launch argument is not in the security allowlist: {s:?}"
+        ))),
+    }
 }
 
 /// Build the argument vector for the core.
@@ -193,7 +318,70 @@ pub fn prepare_launch_prefs(
     }
 }
 
+fn prepare_proxy_webrtc_prefs(user_data_dir: &Path) -> Result<(), LaunchError> {
+    let dir = user_data_dir.join("Default");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("Preferences");
+    let mut prefs: serde_json::Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let prefs = prefs.as_object_mut().ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::InvalidData, "invalid Chromium profile preferences",
+    ))?;
+    let webrtc = prefs.entry("webrtc").or_insert_with(|| serde_json::json!({}));
+    if !webrtc.is_object() {
+        *webrtc = serde_json::json!({});
+    }
+    webrtc["ip_handling_policy"] = serde_json::json!("disable_non_proxied_udp");
+    webrtc["ip_handling_url"] = serde_json::json!([]);
+    webrtc["local_ips_allowed_urls"] = serde_json::json!([]);
+    let tmp = path.with_extension("fury-webrtc-tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&prefs).map_err(std::io::Error::other)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
 pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
+    let mut args = build_switch_args_checked(spec, false).unwrap_or_default();
+    let urls: Vec<String> = spec
+        .start_urls
+        .iter()
+        .filter(|u| !u.trim().is_empty())
+        .filter_map(|u| validate_chromium_start_url(u).ok())
+        .collect();
+    if !urls.is_empty() {
+        args.push("--".to_string());
+        args.extend(urls);
+    }
+    args
+}
+
+pub fn build_args_with_carriers(
+    spec: &LaunchSpec,
+    carrier: &[String],
+) -> Result<Vec<String>, LaunchError> {
+    let mut args = build_switch_args_checked(spec, true)?;
+    args.extend(carrier.iter().cloned());
+    let mut urls = Vec::new();
+    for raw in spec.start_urls {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        urls.push(validate_chromium_start_url(raw)?);
+    }
+    if !urls.is_empty() {
+        args.push("--".to_string());
+        args.extend(urls);
+    }
+    Ok(args)
+}
+
+fn build_switch_args_checked(
+    spec: &LaunchSpec,
+    reject_unknown_extra: bool,
+) -> Result<Vec<String>, LaunchError> {
     let prefs = spec.launch_prefs;
     let restore_session = prefs.and_then(|p| p.restore_last_session).unwrap_or(true);
     let mut args = vec![
@@ -202,11 +390,21 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         // an entry in --proxy-bypass-list is a direct connection from the real IP.
         format!("--proxy-server=http://127.0.0.1:{}", spec.relay_port),
         "--proxy-bypass-list=<-loopback>".to_string(),
+        // Block any accidental host OS DNS query (prefetch/preconnect/STUN/DoH bootstrap):
+        // Chromium only needs to reach the local relay on 127.0.0.1; all remote names are
+        // forwarded as host strings inside CONNECT / HTTP requests to the relay.
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string(),
         "--no-default-browser-check".to_string(),
         "--no-first-run".to_string(),
     ];
     if restore_session {
         args.push("--restore-last-session".to_string());
+    }
+    #[cfg(windows)]
+    if spec.protect_proxy_route {
+        // Keep the browser's component updater while excluding Windows BITS,
+        // which can dial from a separate service with its own proxy settings.
+        args.push("--component-updater=disable-background-downloads".to_string());
     }
     args.extend([
         // Anything that phones home outside the profile proxy is a real-IP leak.
@@ -227,12 +425,6 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         // thing the gate exists to protect: real Chrome accepts Widevine, and a
         // browser that refuses it is a browser that is not Chrome.
         //
-        // What it bought, measured the same day: nothing. With the switch and
-        // without it, a browser left alone for 90 seconds opens connections to
-        // the same set of Google addresses. And under Fury every one of those
-        // goes through the relay, because --proxy-server points at it and the
-        // loopback bypass is removed — so the question was never whether the
-        // browser talks, only whose address it talks from.
         "--disable-domain-reliability".to_string(),
         "--disable-breakpad".to_string(),
         "--safebrowsing-disable-auto-update".to_string(),
@@ -254,9 +446,8 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         // Measured 02.08.2026 with the switch present: a page still received an
         // srflx candidate carrying this machine's real public address.
         //
-        // Now patch 0070, which overrides the preference itself. Nothing to
-        // pass here — and that is the point: a switch is visible in `ps` to any
-        // process on the machine, a preference is not.
+        // Patch 0070 uses the core config. prepare_proxy_webrtc_prefs also
+        // applies the network policy to unpatched Chromium kernels.
         // Turn off Chromium's field-trial testing config.
         //
         // Not a tuning knob — a divergence from real Chrome that our own build
@@ -293,18 +484,10 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         format!("--lang={}", spec.ui_locale),
     ]);
 
-    // Windows: never let the browser relaunch itself (issue 38).
-    //
-    // A browser started elevated while UAC is on restarts itself through
-    // Explorer as the plain user (MaybeAutoDeElevate, chrome_main_delegate.cc)
-    // and exits. The new process is Explorer's child, not ours, so it inherits
-    // none of our handles: the config slot named by --fury-fp-file-handle is
-    // empty there, and patch 0001 stops it on purpose. Seen in a tester's
-    // dumps: the relaunched command line ends in --do-not-de-elevate, which
-    // Chrome appends itself; LastError 6 on the read, no File handle with that
-    // number in the process. It happens whenever Fury runs "as administrator",
-    // which is why it came and went for him. The browser keeps the rights the
-    // agent has; one that loses its persona is the worse outcome.
+    // Windows: pass --do-not-de-elevate so Chromium does not relaunch itself
+    // through Explorer (which would drop inherited carrier handles); when the
+    // agent itself runs elevated, `spawn_unprivileged` de-elevates the child to
+    // a Medium-integrity restricted token while keeping the carrier handles.
     #[cfg(windows)]
     args.push("--do-not-de-elevate".to_string());
 
@@ -390,22 +573,18 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         }
         if let Some(extra) = &p.extra_args {
             for raw in extra {
-                let flag = raw.trim();
-                if flag.is_empty() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                let lower = flag.to_ascii_lowercase();
-                // Guard security-critical isolation flags against accidental override.
-                if lower.starts_with("--proxy-server")
-                    || lower.starts_with("--proxy-bypass-list")
-                    || lower == "--no-proxy-server"
-                    || lower.starts_with("--user-data-dir")
-                    || lower.starts_with("--fury-fp-")
-                    || lower.starts_with("--remote-debugging-port")
-                {
-                    continue;
+                match validate_extra_arg(trimmed) {
+                    Ok(clean) => args.push(clean),
+                    Err(err) => {
+                        if reject_unknown_extra {
+                            return Err(err);
+                        }
+                    }
                 }
-                args.push(flag.to_string());
             }
         }
     }
@@ -448,8 +627,7 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         _ => {}
     }
 
-    args.extend(spec.start_urls.iter().cloned());
-    args
+    Ok(args)
 }
 
 /// Validate, then spawn.
@@ -459,7 +637,7 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
 /// The deep consistency checks live on the persona this config was derived from
 /// — a valid persona cannot produce a contradictory config — so what is checked
 /// here is the other failure: a config the core will not understand.
-pub fn spawn(spec: &LaunchSpec) -> Result<std::process::Child, LaunchError> {
+pub fn spawn(spec: &LaunchSpec) -> Result<fury_platform::ManagedChild, LaunchError> {
     if let Err(missing) = fury_shared::fingerprint::check_core_config(spec.config) {
         let msg = missing
             .iter()
@@ -471,6 +649,9 @@ pub fn spawn(spec: &LaunchSpec) -> Result<std::process::Child, LaunchError> {
 
     if !spec.core_binary.exists() {
         return Err(LaunchError::CoreMissing(spec.core_binary.to_path_buf()));
+    }
+    if spec.protect_proxy_route {
+        prepare_proxy_webrtc_prefs(spec.user_data_dir)?;
     }
 
     // The Widevine CDM, into this profile and not into the signed core: see
@@ -507,9 +688,6 @@ pub fn spawn(spec: &LaunchSpec) -> Result<std::process::Child, LaunchError> {
     #[cfg(not(target_os = "macos"))]
     let core_binary = spec.core_binary;
 
-    let mut cmd = std::process::Command::new(core_binary);
-    cmd.args(build_args(spec)).stdin(Stdio::null());
-
     // The config arrives as an inherited open file — fd 3 on macOS, a HANDLE on
     // Windows — which the core reads to EOF (components/fury/fury_config.cc).
     // Both carriers have to stay alive until spawn returns: the child gets a
@@ -526,13 +704,58 @@ pub fn spawn(spec: &LaunchSpec) -> Result<std::process::Child, LaunchError> {
         None => None,
     };
 
-    cmd.args(carrier_switches(&config, oscrypt.as_ref()));
-    config.attach(&mut cmd);
-    if let Some(c) = &oscrypt {
-        c.attach(&mut cmd);
+    let carriers = carrier_switches(&config, oscrypt.as_ref());
+    let argv = build_args_with_carriers(spec, &carriers)?;
+
+    let mut env_set = Vec::new();
+    if let Some(tmp_dir) = spec.runtime_tmp_dir {
+        std::fs::create_dir_all(tmp_dir)?;
+        let meta = std::fs::symlink_metadata(tmp_dir)?;
+        if crate::paths::is_reparse_or_symlink(&meta) {
+            return Err(LaunchError::InvalidArgs(format!(
+                "runtime temp directory must not be a symlink or reparse point: {}",
+                tmp_dir.display()
+            )));
+        }
+        let tmp_str = tmp_dir.to_string_lossy().to_string();
+        env_set.push(("TEMP".to_string(), tmp_str.clone()));
+        env_set.push(("TMP".to_string(), tmp_str));
     }
 
-    let child = cmd.spawn()?;
+    #[cfg(windows)]
+    let child = {
+        let mut handles = vec![config.raw_handle()];
+        if let Some(c) = &oscrypt {
+            handles.push(c.raw_handle());
+        }
+        fury_platform::spawn_unprivileged(&fury_platform::SpawnOptions {
+            program: core_binary,
+            args: &argv,
+            env_remove: &PROXY_ENV_VARS,
+            env_set: &env_set,
+            inherit_handles: &handles,
+            create_no_window: false,
+            force_restricted_token: false,
+        })?
+    };
+
+    #[cfg(not(windows))]
+    let child = {
+        let mut cmd = std::process::Command::new(core_binary);
+        cmd.args(&argv).stdin(Stdio::null());
+        for var in PROXY_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        for (k, v) in &env_set {
+            cmd.env(k, v);
+        }
+        config.attach(&mut cmd);
+        if let Some(c) = &oscrypt {
+            c.attach(&mut cmd);
+        }
+        fury_platform::ManagedChild::from(cmd.spawn()?)
+    };
+
     drop(config);
     drop(oscrypt);
     Ok(child)
@@ -631,6 +854,7 @@ mod tests {
             user_data_dir: Path::new("/tmp/p"),
             config: cfg,
             relay_port: 41000,
+            protect_proxy_route: true,
             restrictions,
             start_urls: &[],
             debug_port: Some(9222),
@@ -639,6 +863,7 @@ mod tests {
             os_crypt_key: None,
             ui_locale: "de",
             launch_prefs: None,
+            runtime_tmp_dir: None,
         }
     }
 
@@ -649,9 +874,28 @@ mod tests {
         let cfg = sample_config();
         let args = build_args(&spec_for(r, &cfg));
 
+        #[cfg(windows)]
+        assert!(args.iter().any(|a| a == "--component-updater=disable-background-downloads"));
+
         assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")));
         assert!(args.iter().any(|a| a == "--fury-lock-devtools"));
         assert!(args.iter().any(|a| a == "--fury-lock-data-export"));
+    }
+
+    #[test]
+    fn proxy_webrtc_preferences_restrict_udp_and_preserve_profile_settings() {
+        let dir = std::env::temp_dir().join(format!("fury-webrtc-prefs-{}", uuid::Uuid::now_v7()));
+        let profile = dir.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        let path = profile.join("Preferences");
+        std::fs::write(&path, br#"{"profile":{"name":"synthetic"},"webrtc":{"ip_handling_policy":"default","ip_handling_url":["https://test.invalid"],"local_ips_allowed_urls":["https://test.invalid"]}}"#).unwrap();
+        prepare_proxy_webrtc_prefs(&dir).unwrap();
+        let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(prefs["profile"]["name"], "synthetic");
+        assert_eq!(prefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
+        assert_eq!(prefs["webrtc"]["ip_handling_url"], serde_json::json!([]));
+        assert_eq!(prefs["webrtc"]["local_ips_allowed_urls"], serde_json::json!([]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -727,6 +971,7 @@ mod tests {
         let args = build_args(&spec_for(r, &cfg));
 
         assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:41000"));
+        assert!(args.iter().any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"));
         assert!(args.iter().any(|a| a == "--disable-quic"));
         // Not networking, but the same class of problem: a build setting that
         // silently makes this browser behave unlike the one it claims to be.
@@ -881,6 +1126,9 @@ mod tests {
             mute_audio: Some(true),
             extra_args: Some(vec![
                 "--proxy-server=http://evil:1234".into(),
+                "--proxy-pac-url=http://evil/pac".into(),
+                "--proxy-auto-detect".into(),
+                "--host-resolver-rules=MAP * 1.2.3.4".into(),
                 "--force-dark-mode".into(),
             ]),
             ..Default::default()
@@ -895,5 +1143,50 @@ mod tests {
         assert!(args.iter().any(|a| a == "--force-dark-mode"));
         assert!(!args.iter().any(|a| a == "--restore-last-session"));
         assert!(!args.iter().any(|a| a.contains("evil:1234")));
+        assert!(!args.iter().any(|a| a.contains("evil/pac")));
+        assert!(!args.iter().any(|a| a == "--proxy-auto-detect"));
+        assert!(!args.iter().any(|a| a.contains("1.2.3.4")));
+
+        // build_args_with_carriers rejects non-allowlisted flags and unsafe start_urls,
+        // and places carrier switches strictly before "--" and URLs after "--".
+        let carriers = vec!["--fury-fp-fd=3".to_string()];
+        let mut strict_spec = spec_for(LaunchRestrictions::for_perms(PermSet::full_profile_work()), &cfg);
+        assert!(build_args_with_carriers(&spec, &carriers).is_err());
+
+        let allowed_prefs = LaunchPrefs {
+            extra_args: Some(vec![
+                "--force-dark-mode".into(),
+                "--force-device-scale-factor=1.5".into(),
+            ]),
+            ..Default::default()
+        };
+        let urls = vec!["https://example.com/login".to_string()];
+        strict_spec.launch_prefs = Some(&allowed_prefs);
+        strict_spec.start_urls = &urls;
+        let argv = build_args_with_carriers(&strict_spec, &carriers).unwrap();
+        let dash_pos = argv.iter().position(|a| a == "--").expect("missing -- terminator");
+        let carrier_pos = argv.iter().position(|a| a == "--fury-fp-fd=3").expect("missing carrier");
+        let url_pos = argv.iter().position(|a| a == "https://example.com/login").expect("missing url");
+        assert!(carrier_pos < dash_pos && url_pos > dash_pos);
+
+        for bad_url in [
+            "--no-proxy-server",
+            "-proxy-server=http://1.2.3.4:80",
+            "file:///C:/Windows/win.ini",
+        ] {
+            let bad = vec![bad_url.to_string()];
+            let mut s = spec_for(LaunchRestrictions::for_perms(PermSet::full_profile_work()), &cfg);
+            s.start_urls = &bad;
+            assert!(build_args_with_carriers(&s, &carriers).is_err(), "{bad_url}");
+        }
+        for bad_flag in ["--no-sandbox", "--disable-web-security", "-proxy-server=http://1.2.3.4"] {
+            let bad_p = LaunchPrefs {
+                extra_args: Some(vec![bad_flag.into()]),
+                ..Default::default()
+            };
+            let mut s = spec_for(LaunchRestrictions::for_perms(PermSet::full_profile_work()), &cfg);
+            s.launch_prefs = Some(&bad_p);
+            assert!(build_args_with_carriers(&s, &carriers).is_err(), "{bad_flag}");
+        }
     }
 }

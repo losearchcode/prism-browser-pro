@@ -78,7 +78,11 @@ pub struct Server {
 }
 
 impl Server {
-    fn client() -> anyhow::Result<reqwest::Client> {
+    async fn client() -> anyhow::Result<reqwest::Client> {
+        let settings = crate::client_net::current();
+        if settings.network_mode == "builtin" {
+            return crate::client_net::build_http_client_with(&settings, Duration::from_secs(300)).await;
+        }
         Ok(reqwest::Client::builder()
             // Generous: a bundle is tens of megabytes and a loaded box is slow,
             // but not unbounded — a wedged server must surface, not hang a
@@ -101,7 +105,7 @@ impl Server {
     /// (01.10.2026). A server older than this ignores the header and sends the
     /// bundle, which the caller then recognises by its version.
     pub async fn fetch_bundle(&self, profile_id: &str, have: Option<i32>) -> anyhow::Result<Fetched> {
-        let mut req = Self::client()?
+        let mut req = Self::client().await?
             .get(format!("{}/v1/profiles/{profile_id}/bundle", self.url))
             .bearer_auth(&self.token);
         if let Some(v) = have {
@@ -145,7 +149,7 @@ impl Server {
         lock_token: &str,
         key_generation: Option<i32>,
     ) -> anyhow::Result<i32> {
-        let mut req = Self::client()?
+        let mut req = Self::client().await?
             .post(format!("{}/v1/profiles/{profile_id}/bundle", self.url))
             .bearer_auth(&self.token)
             .header("x-fury-sha256", sha256)
@@ -197,7 +201,7 @@ impl Server {
     /// close-by-hand path did not, and the whole argument for the reaper is
     /// that those two paths should be one.
     pub async fn release_lock(&self, profile_id: &str, lock_token: &str) -> anyhow::Result<()> {
-        let res = Self::client()?
+        let res = Self::client().await?
             .post(format!("{}/v1/profiles/{profile_id}/unlock", self.url))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({ "lock_token": lock_token }))
@@ -210,7 +214,7 @@ impl Server {
     }
 
     async fn beat(&self, profile_id: &str, lock_token: &str) -> anyhow::Result<Beat> {
-        let res = Self::client()?
+        let res = Self::client().await?
             .post(format!("{}/v1/profiles/{profile_id}/lock/heartbeat", self.url))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({ "lock_token": lock_token }))

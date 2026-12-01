@@ -2996,3 +2996,457 @@ button.partnerBuy svg {
   background: color-mix(in srgb, var(--ok, #16a34a) 14%, transparent);
   color: var(--ok, #16a34a);
 }
+
+
+/* ---- Roxy-style network chip (3-stage pipeline + data stream) ---- */
+.grid td.netCol {
+  white-space: nowrap;
+  width: 1%;
+  vertical-align: middle;
+}
+
+.netChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+}
+
+.netStage {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--raised);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text-dim);
+  transition: border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.netStage:hover {
+  border-color: var(--accent, var(--line-strong));
+}
+
+.netOsTone-win {
+  color: #38bdf8;
+}
+
+.netOsTone-mac {
+  color: var(--text-dim);
+}
+
+.netOsTone-android {
+  color: #4ade80;
+}
+
+.netStage-acc {
+  background: transparent;
+}
+
+.netStage-dim {
+  opacity: 0.55;
+}
+
+.netAccBadge {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.netWire {
+  position: relative;
+  width: 22px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 2px;
+}
+
+.netWireTrack {
+  width: 100%;
+  height: 2px;
+  background: repeating-linear-gradient(
+    to right,
+    var(--line-strong) 0 4px,
+    transparent 4px 7px
+  );
+  border-radius: 2px;
+}
+
+.netWire-flow .netWireTrack {
+  background: repeating-linear-gradient(
+    to right,
+    color-mix(in srgb, var(--ok) 80%, transparent) 0 5px,
+    transparent 5px 9px
+  );
+  background-size: 18px 2px;
+  animation: netFlowDash 1.1s linear infinite;
+}
+
+.netWire-flow::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  margin-top: -2.5px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+  animation: netFlowParticle 1.4s linear infinite;
+}
+
+.netWire-flow.netWire-2::after {
+  animation-delay: 0.45s;
+}
+
+.netWire-fail .netWireTrack {
+  background: repeating-linear-gradient(
+    to right,
+    rgba(220, 38, 38, 0.72) 0 4px,
+    transparent 4px 7px
+  );
+}
+
+.netWireBreak {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: #dc2626;
+  background: var(--surface);
+  padding: 0 2px;
+}
+
+@keyframes netFlowDash {
+  from { background-position: 0 0; }
+  to { background-position: 18px 0; }
+}
+
+@keyframes netFlowParticle {
+  0% { left: 0; opacity: 0.15; }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { left: calc(100% - 5px); opacity: 0.15; }
+}
+
+.netNode {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--raised);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text-dim);
+}
+
+.netNode .flag {
+  font-size: 15px;
+  line-height: 1;
+  border-radius: 50%;
+  overflow: hidden;
+}
+
+.netNode:hover {
+  border-color: var(--accent, var(--line-strong));
+}
+
+.netNode-direct {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-faint);
+}
+
+.netNode-direct:hover {
+  border-color: var(--line-strong);
+  background: var(--raised);
+  color: var(--text-dim);
+}
+
+.netNode-none {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-faint);
+}
+
+.netChip-active .netNode.netSt-ok {
+  border-color: color-mix(in srgb, var(--ok) 65%, var(--line-strong));
+}
+
+.netNode.netSt-fail {
+  border-color: #dc2626;
+  color: #dc2626;
+}
+
+.netDot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--surface);
+  background: var(--text-faint);
+}
+
+.netSt-ok .netDot {
+  background: var(--ok);
+}
+
+.netSt-fail .netDot {
+  background: #dc2626;
+}
+
+.netSt-pending .netDot {
+  background: var(--warn);
+  animation: netPulse 1s ease-in-out infinite;
+}
+
+.netNode-none .netDot {
+  background: var(--warn);
+}
+
+@keyframes netPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
+}
+
+.netGwMark {
+  position: absolute;
+  bottom: -3px;
+  right: -5px;
+  font-size: 8px;
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--accent-dim, var(--raised));
+  color: var(--text-dim);
+  line-height: 1.3;
+}
+
+.netQuick {
+  margin-left: 5px;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.grid tbody tr:hover .netQuick,
+.netQuick:focus-visible {
+  opacity: 1;
+}
+
+.netQuick:disabled {
+  cursor: default;
+}
+
+.netQuick.netSt-pending svg {
+  animation: proxyCheckSpin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .netWire-flow .netWireTrack,
+  .netWire-flow::after,
+  .netSt-pending .netDot,
+  .netQuick.netSt-pending svg {
+    animation: none;
+  }
+}
+
+.proGwHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+.proGwActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.proGwActions button {
+  padding: 5px 10px;
+}
+
+.proNodeFilterBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 900px) {
+  .proGwHead {
+    flex-wrap: wrap;
+  }
+  .proGwActions {
+    flex-wrap: wrap;
+  }
+}
+
+.netShieldBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.netShieldBar.ok {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 28%, transparent);
+}
+
+.netShieldBar.warn {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
+}
+
+.netCard {
+  position: fixed;
+  z-index: 1000;
+  width: 320px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+}
+
+.netCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.netCardTitle {
+  font-weight: 600;
+  color: var(--text);
+}
+
+dl.netKv {
+  display: grid;
+  grid-template-columns: 76px 1fr;
+  gap: 4px 8px;
+  margin: 0;
+}
+
+dl.netKv dt {
+  color: var(--text-faint);
+}
+
+dl.netKv dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.netCardNote {
+  margin-top: 6px;
+}
+
+.netCardErr {
+  overflow-wrap: anywhere;
+}
+
+.netCardActions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.netCardActions button {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.rowMoreBtn svg {
+  stroke-width: 3;
+}
+
+.rowMenuPop {
+  position: fixed;
+  z-index: 1000;
+  min-width: 160px;
+  max-width: min(260px, 92vw);
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+}
+
+.rowMenuPop button {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-start;
+  background: transparent;
+  border: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.rowMenuPop button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.rowMenuPop button.danger {
+  color: #dc2626;
+}
+
+.rowMenuPop button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

@@ -187,6 +187,8 @@ pub struct LaunchPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_on_country_change: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_system_isolation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_args: Option<Vec<String>>,
 }
 

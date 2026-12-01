@@ -78,5 +78,6 @@ func main() {
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
 	antiDrift.StopAll()
+	srv.Close()
 	rm.CloseAll()
 }

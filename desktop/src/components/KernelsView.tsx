@@ -202,7 +202,14 @@ export function KernelsView({
                 >
                   {categoryKernels.map((k) => (
                     <option key={k.id} value={k.id}>
-                      {k.name} · {k.installed ? pt("kern.installed") : pt("kern.missing")}
+                      {k.name} ·{" "}
+                      {k.integrity_status === "corrupted"
+                        ? pt("kern.corrupted")
+                        : k.integrity_status === "migration_required"
+                          ? pt("kern.migrationRequired")
+                          : k.installed
+                            ? pt("kern.installed")
+                            : pt("kern.missing")}
                       {k.is_default ? ` (${pt("kern.builtinDefault")})` : ""}
                     </option>
                   ))}
@@ -211,16 +218,26 @@ export function KernelsView({
             </div>
 
             <div className="proChipBar">
-              {categoryKernels.map((k) => (
-                <button
-                  key={k.id}
-                  className={selected?.id === k.id ? "proChip active" : "proChip"}
-                  onClick={() => setSelectedId(k.id)}
-                >
-                  <span className={`proDot ${k.installed ? "ok" : "warn"}`} />
-                  <span>{k.name}</span>
-                </button>
-              ))}
+              {categoryKernels.map((k) => {
+                const dotClass =
+                  k.integrity_status === "corrupted"
+                    ? "danger"
+                    : k.integrity_status === "migration_required"
+                      ? "warn"
+                      : k.installed
+                        ? "ok"
+                        : "warn";
+                return (
+                  <button
+                    key={k.id}
+                    className={selected?.id === k.id ? "proChip active" : "proChip"}
+                    onClick={() => setSelectedId(k.id)}
+                  >
+                    <span className={`proDot ${dotClass}`} />
+                    <span>{k.name}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -234,6 +251,27 @@ export function KernelsView({
             const pct =
               dl && dl.total > 0 ? Math.min(100, Math.round((dl.downloaded / dl.total) * 100)) : 0;
             const mb = Math.max(1, Math.round(selected.file_size / (1024 * 1024)));
+            const needsRepair =
+              selected.integrity_status === "corrupted" ||
+              selected.integrity_status === "migration_required";
+            const statusBadgeClass =
+              selected.integrity_status === "corrupted"
+                ? "danger"
+                : selected.integrity_status === "migration_required"
+                  ? "warn"
+                  : selected.installed
+                    ? "ok"
+                    : "warn";
+            const statusLabel =
+              selected.integrity_status === "corrupted"
+                ? pt("kern.corrupted")
+                : selected.integrity_status === "migration_required"
+                  ? pt("kern.migrationRequired")
+                  : selected.integrity_status === "verified"
+                    ? pt("kern.verified")
+                    : selected.installed
+                      ? pt("kern.installed")
+                      : pt("kern.missing");
 
             return (
               <div className="proCard" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -249,8 +287,8 @@ export function KernelsView({
                           ? pt("kern.engineGecko")
                           : pt("kern.engineChromium")}
                       </span>
-                      <span className={`proBadge ${selected.installed ? "ok" : "warn"}`}>
-                        {selected.installed ? pt("kern.installed") : pt("kern.missing")}
+                      <span className={`proBadge ${statusBadgeClass}`}>
+                        {statusLabel}
                       </span>
                     </div>
                     <div className="small muted" style={{ marginTop: 6 }}>
@@ -263,6 +301,18 @@ export function KernelsView({
                       : pt("kern.unused")}
                   </span>
                 </div>
+
+                {needsRepair && (selected.integrity_message || selected.repair_hint) && (
+                  <div
+                    className={`proBadge ${selected.integrity_status === "corrupted" ? "danger" : "warn"}`}
+                    style={{ whiteSpace: "normal", display: "block", padding: "8px 10px", lineHeight: 1.5 }}
+                  >
+                    {selected.integrity_message && <div>{selected.integrity_message}</div>}
+                    {selected.repair_hint && (
+                      <div style={{ marginTop: 4, opacity: 0.9 }}>{selected.repair_hint}</div>
+                    )}
+                  </div>
+                )}
 
                 <dl className="proSpecGrid" style={{ margin: 0 }}>
                   <div className="proSpecItem">
@@ -338,9 +388,13 @@ export function KernelsView({
                     disabled={busyId === selected.id || active}
                     onClick={() => void startDownload(selected.id)}
                   >
-                    {active ? pt("kern.downloading", { pct }) : pt("kern.download", { mb })}
+                    {active
+                      ? pt("kern.downloading", { pct })
+                      : needsRepair
+                        ? pt("kern.repairDownload", { mb })
+                        : pt("kern.download", { mb })}
                   </button>
-                  {selected.installed && (
+                  {(selected.installed || needsRepair) && (
                     <button
                       className="ghost"
                       disabled={busyId === selected.id}

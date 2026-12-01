@@ -38,6 +38,7 @@ export function Cookies({
   //
   // `a=1;b=2`, as a seller's line holds them, is taken too, for the site below:
   // the import of such a line keeps them in the login when it has no proxy yet.
+  const canExport = profile.permissions.includes("export_cookies");
   const isString = text.trim() !== "" && !/^[[{]/.test(text.trim());
   const parsed = (): unknown[] | null => parseCookieCell(text, site, Math.floor(Date.now() / 1000));
   const ready = text.trim() !== "" && parsed() !== null;
@@ -83,13 +84,13 @@ export function Cookies({
 
         <div className="modalFoot">
           <button
-            disabled={busy}
+            disabled={busy || !canExport}
             onClick={async () => {
               setBusy(true);
               setError(null);
               setNote(null);
               try {
-                const { cookies } = await api.exportCookies(profile.id);
+                const { cookies } = await api.exportCookies(profile.id, profile.origin);
                 setText(JSON.stringify(cookies, null, 2));
                 setNote(t("ck.exported", { n: cookies.length }));
               } catch (e) {

@@ -648,3 +648,269 @@
   ```powershell
   git reset --hard checkpoint/22-prism-public-release-ready
   ```
+
+---
+
+## Entry #27 — 2026-11-29 19:58 (+08:00) | Roxy 风格图形化网络状态列 + 悬浮卡片 + ⋮ 操作菜单
+
+- **操作内容**：
+  1. **新增图标与多语言文案**（`desktop/src/components/Icon.tsx`、`desktop/src/i18nPro.ts`）：
+     - 新增 `windows`、`apple`、`android`、`wifi`、`more` 五个内联 SVG 图标路径，零外部网络请求。
+     - 在中英文词典中新增 `nc.*` 网络卡片与状态文案及 `row.more`（`更多操作` / `More actions`）。
+  2. **Roxy 风格图形化网络列与悬浮详情卡**（新建 `desktop/src/components/NetworkChip.tsx`）：
+     - 单元格改为单行紧凑图形排布：`[系统图标] --- [节点圆形状态钮] [快捷检测]`，彻底解决窄窗口下代理名称竖排换行问题。
+     - 三种主要视觉状态：外部代理/网关正常（国旗圆标 + 绿点）、窗口网络本地直连/未配代理（虚线灰色 Wi-Fi；未允许直连时附琥珀色提醒点）、代理失败（红色地球 + 红点）。
+     - 鼠标悬停或键盘聚焦弹出 320px `createPortal` 悬浮卡片，显示代理/网关名称、地址、出口 IP、国家、延迟、路由策略与完整错误详情，并提供检测、轮换 IP、编辑、网络详情快捷按钮；单击圆形节点直接进入代理编辑。
+  3. **行操作精简与样式完善**（新建 `desktop/src/components/RowMenu.tsx`、更新 `desktop/src/components/ProfileTable.tsx`、`desktop/src/styles.css`）：
+     - 行尾保留「打开/关闭/接管」主按钮与「编辑」图标按钮，将共享、锁定/解锁环境、扩展、克隆、检测网络、删除收进「⋮ 更多操作」Portal 下拉菜单。
+     - 追加 `.netCol` / `.netChip` / `.netCard` / `.rowMenuPop` 样式并兼容 `prefers-reduced-motion`。
+- **验证结果**：
+  - `npm run build`（`tsc --noEmit && vite build`）：零错误通过，共转换 `119 modules`（`3.13s`）。
+  - 隐私扫描（`git grep -n -I -E` 检查本地用户路径）：`PRIVACY_EXIT=1`（零命中）。
+  - 检测到用户当前正运行 `target\release\fury-desktop.exe`（PID `41724`），按规范未强制终止进程，跳过本地 Release 重新打包。
+- **Git Commit**：
+  - `checkpoint/23-roxy-style-network-chip`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #28 — 2026-11-30 01:23 (+08:00) | Roxy 三阶段管道数据流动画 + 全链路 Fail-Closed 防泄漏加固
+
+- **操作内容**：
+  1. **RoxyBrowser 三阶段图形化管道与数据流动效**（`desktop/src/components/NetworkChip.tsx`、`ProfileTable.tsx`、`ProfileDialog.tsx`、`App.tsx`、`Icon.tsx`、`i18nPro.ts`、`styles.css`）：
+     - 将网络列升级为 `[窗口设置] ──▶ [代理通道] ──▶ [出口账号]` 三阶段管道。
+     - 代理/网关正常时两条连线展示连续向右流动的绿色虚线与光点数据流（运行中加速高亮）；代理失败时显示红色静态断连线与阻断标；检测中显示琥珀色脉动流。
+     - 三阶段各自支持独立鼠标悬停详情卡（窗口设置卡含 OS/内核/指纹/时区/WebRTC；代理卡含 Fail-Closed 策略标识/节点详情/错误/快捷动作；出口账号卡按需懒加载已保存登录凭据个数与摘要，零密码明文暴露且不请求外部 favicon），点击各阶段直达 `ProfileDialog` 对应 Tab（`General` / `Proxy` / `Logins`）。
+  2. **全链路 Fail-Closed 防泄漏加固**（`agent/src/launcher.rs`、`gecko_launcher.rs`、`net_gateway.rs`、`relay.rs`、`webstore.rs`、`ipc.rs`）：
+     - Chromium 启动清零 8 个系统代理环境变量，并拦截 `extra_args` 中的 `--proxy-pac-url` / `--proxy-auto-detect`。
+     - Camoufox `user.js` 锁死 `network.proxy.failover_direct = false`、`network.proxy.failover_timeout = 0`、`network.http.http3.enabled = false`、`network.trr.mode = 5` 等防回退/防 DoH 旁路项。
+     - `mz-net-gateway` 启动时清除宿主代理环境变量；`relay::via` 与 `webstore::fetch` 显式调用 `reqwest` `.no_proxy()`。
+     - `Agent::launch` 严格拦截缺失主节点的网关绑定与已失效/已删除的 `proxy_id` 引用，即使 `allow_no_proxy` 为 `true` 也绝不静默降级直连。
+- **验证结果**：
+  - `cargo test -p fury-agent`：`319 passed; 0 failed; 3 ignored`（含新增单元测试 `broken_proxy_reference_refuses_launch_even_when_allow_no_proxy_is_true` 及启动参数/首选项强化断言）。
+  - `npm run build`（`tsc --noEmit && vite build`）：零错误通过，转换 `119 modules`（`5.11s`）。
+  - 隐私扫描（`git grep -n -I -E` 检查 `desktop/src` 与 `agent/src`）：`PRIVACY_EXIT=1`（零命中）。
+  - 检测到 `fury-desktop.exe`（PID `16596`）与 `fury-agent.exe`（PID `29048`）正在运行，按规范未强制终止进程，跳过本地 Release 重编译。
+- **Git Commit**：
+  - `checkpoint/24-roxy-3stage-flow-and-fail-closed-hardening`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #29 — 2026-11-30 01:28 (+08:00) | 宿主机真实环境防泄露/防污染深度加固（死代理拒启 + DNS 封堵 + 独立 TEMP + WebRTC 无宿主机候选）
+
+- **操作内容**：
+  1. **静态外部代理失效 Fail-Closed 拒启**（`agent/src/ipc.rs`）：
+     - 在 `Agent::launch` 中，当绑定了静态外部代理且非强制启动（`has_effective_proxy && !via_gateway && !force`）时，若启动前出口探测失败，不再打日志后以默认 `UTC / en-US` 继续启动浏览器，而是直接按 Fail-Closed 拒绝启动，避免代理失效或环境参数失配造成账号污染。
+     - 新增单元测试 `dead_static_proxy_refuses_launch_fail_closed`。
+  2. **Chromium 本地 DNS 阻断与独立临时目录**（`agent/src/launcher.rs`）：
+     - 默认注入 `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`，并在 `extra_args` 中禁止覆盖 `--host-resolver-rules`，彻底阻止 Chromium 绕过本地 relay 向宿主机发起 OS 级 DNS 预解析或 STUN 解析。
+     - 为每个环境在 `user_data_dir/tmp` 创建独立临时目录并覆盖 `TEMP` / `TMP`，防止写入系统盘用户目录导致真实用户名外泄或跨环境污染。
+  3. **Camoufox (Gecko) WebRTC 宿主机 ICE 候选封堵**（`agent/src/gecko_launcher.rs`）：
+     - 在 `user.js` 增加 `media.peerconnection.ice.default_address_only = true` 与 `media.peerconnection.ice.no_host = true`，即便显式开启 WebRTC 也绝不暴露宿主机局域网候选地址。
+- **验证结果**：
+  - `cargo test -p fury-agent`：**`320 passed; 0 failed; 3 ignored`**（`22.87s`，含新增 `dead_static_proxy_refuses_launch_fail_closed` 及 Chromium/Gecko 新断言）。
+  - 隐私扫描（`git grep -n -I -E` 检查 `agent/src`）：`PRIVACY_EXIT=1`（零命中）。
+  - 检测到 `fury-desktop.exe`（`16596`）、`fury-agent.exe`（`29048`）、`mz-net-gateway.exe`（`2940`）正在运行，按规范未强制结束进程，跳过本地 Release 重新打包。
+- **Git Commit**：
+  - `checkpoint/25-strict-host-env-and-dead-proxy-isolation`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #30 — 2026-11-30 02:12 (+08:00) | 严格仅在「运行+代理成功」触发数据流动效 + 代理池网关防挤与订阅筛选下拉栏优化
+
+- **操作内容**：
+  1. **三阶段连接动效与本地直连图标精确对齐**（`desktop/src/components/Icon.tsx`、`NetworkChip.tsx`、`styles.css`）：
+     - 在 `Icon.tsx` 新增独立本地路由器信号图标 `router`，用于「窗口网络（本地直连）」及未配置代理态，彻底区分于代理地球/国旗。
+     - 严格收紧连线条件：仅当 **`running && isProxied && status === "ok"`** 同时成立时，两条连接线才展示绿色数据流动效并高亮节点；代理失败显示红色地球 + 红点 + 红色断开虚线；其他所有情况（未打开实例、本地直连、未配代理、未检测、检测中）连线一律保持静默灰色虚线。
+     - `netNode-direct` 取消硬边框并移除多余状态圆点，贴近 Roxy 第 2 行简洁外观。
+  2. **代理池 / 嵌入式网关页排版优化**（`desktop/src/components/SubscriptionsView.tsx`、`i18nPro.ts`、`styles.css`）：
+     - 将顶部「嵌入式 sing-box 隔离网关」卡片状态徽章精简为固定长度文本（`已启动` / `未启动`），把监听地址 `127.0.0.1:port` 下移至第二行详情栏，并新增 `.proGwHead`（宽屏 `flex-wrap: nowrap`）与 `.proGwActions`，避免点击开启网关后按钮被挤到下一行。
+     - 「订阅列表 (N)」卡片右上角新增「收起订阅列表 / 展开订阅列表」切换按钮，折叠后可为下方节点池释放更大显示空间。
+     - 将节点池底部的订阅源筛选平铺按钮改为 `<Select>` 下拉框，解决订阅源增多后横排拥挤的问题。
+- **验证结果**：
+  - `npm run build`（`tsc --noEmit && vite build`）：零错误通过，转换 `119 modules`（`3.53s`）。
+  - 隐私扫描（`git grep -n -I -E` 检查 `desktop/src`）：`PRIVACY_EXIT=1`（零命中）。
+  - `npx tauri build --no-bundle`（`PRISM_APP_VERSION=0.7.5.1`）：`TAURI_BUILD_EXIT=0`，成功生成最新 `target\release\fury-desktop.exe`（`21,889,536` 字节，`2026/11/30 02:11:21`）。
+- **Git Commit**：
+  - `checkpoint/26-roxy-flow-trigger-and-subscriptions-layout`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #31 — 2026-11-30 03:04 (+08:00) | 第一阶段安全加固（宿主机防泄露/防污染 #1、#2、#3、#4、#9）
+
+- **操作内容**：
+  1. **#1 团队环境包越界写入防护与原子解包**（`agent/src/bundle.rs`、`agent/src/paths.rs`）：
+     - `validate_bundle_rel_path` 全量拦截路径遍历（`..`）、盘符/前缀（`C:\...`）、绝对根路径（`\...`）、Windows 保留设备名（`CON`/`PRN`/`NUL`/`COM1` 等）、冒号/ADS、非法尾缀空格/点，同时拦截 `tar` 内的符号链接/硬链接/特殊设备条目。
+     - `unpack` 改为相邻 `.unpack-*` 暂存目录全量解包校验 + 同级重命名原子切换（失败保留原环境与同步状态），并在解包/打包阶段统一阻断重解析点与越界读出。
+  2. **#2 启动页 URL 强制约束、`--` 开关终止符与 `extra_args` 白名单**（`agent/src/launcher.rs`、`gecko_launcher.rs`、`ipc.rs`、`main.rs`、`rekey.rs`）：
+     - 统一经 `validate_http_start_url` 限制启动页为合法 `http(s)` URL（拒绝 `-`/`--`/`file://` 等输入），Chromium 将载体开关（`--fury-fp-*`、`--fury-oscrypt-*`）置于 `--` 之前、URL 置于 `--` 之后；Gecko 同样校验 URL 并加 `--` 终止符。
+     - Chromium `extra_args` 改为规范化白名单 `validate_extra_arg`，未知开关一律在 `spawn()` 前拒绝（兼容旧 `build_args` 签名下仍自动剔除）。
+  3. **#3 网关热切换与手动恢复先验后切**（`services/net-gateway/internal/router/{builder.go,manager.go}`、`guard/guard.go`、`api/{server.go,server_test.go}`）：
+     - 新增 `StartEphemeralBindBox` + `validateCandidateRoute`，使 `HotSwitch` 与 `ResetCircuit` 在提交业务端口前先经独立临时实例探测并通过严格出口 IP/国家校验（开启校验但缺 `country_code`/`ip` 一律视为失败）。
+     - 在 `ProfileInstance` 增加代际号 `gen` + `HotSwitchIfGen` / `ResetCircuitIfGen`，并发解绑或状态变化返回 `409 Conflict`，禁止过期探测复活已关闭环境；`guard.go` 同步补齐缺失国家码时的熔断条件并重编 `bin/mz-net-gateway.exe`。
+  4. **#4 Camoufox 回环劫持与 HTTP/3 首选项修正**（`agent/src/gecko_launcher.rs`）：
+     - 新增 `network.proxy.allow_hijacking_localhost = true`，并将 `network.http.http3.enabled` 修正为 Mozilla 真实首选项名 `network.http.http3.enable = false`。
+  5. **#9 运行期临时目录迁出环境同步目录**（`agent/src/paths.rs`、`bundle.rs`、`launcher.rs`、`gecko_launcher.rs`、`ipc.rs`）：
+     - 将 Chromium / Camoufox `TEMP`、`TMP` 迁至 `data_dir()/runtime-tmp/<profile_id>`（显式建目录与重解析点校验，失败即阻断启动），退出时清理并在 Agent 启动时清扫孤儿目录；`bundle` 打包 `SKIP_COMPONENTS` 与解包均排除历史 `tmp`。
+- **验证结果**：
+  - Go 网关全量测试（`go test -tags "with_quic,with_utls,with_wireguard" ./...`）：5 个包全部通过（含新增 7 阶段集成测试用例 `TestHotSwitchAndResetValidateBeforeCommitAndHandleConcurrentUnbind`），并重新生成 `services/net-gateway/bin/mz-net-gateway.exe`（`56,576,000` 字节）。
+  - Rust 全量回归测试（`cargo test -p fury-agent -p fury-shared -p fury-platform -p fury-server -p fury-desktop`）：
+    - `fury-agent`：`322 passed; 0 failed; 3 ignored`（`26.04s`）
+    - `fury-desktop`：`47 passed; 0 failed`（`45.43s`）
+    - `fury-platform`：`16 passed; 0 failed`（`0.21s`）
+    - `fury-server`：`61 passed; 0 failed`（`1.81s`）
+    - `fury-shared`：`132 passed; 0 failed`（`67.77s`）
+  - 隐私扫描（`git grep -n -I -E` 检查 `agent/src` 与 `services/net-gateway`）：`PRIVACY_EXIT=1`（零命中）。
+- **Git Commit**：
+  - `checkpoint/27-phase1-host-isolation-p1-fixes`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #32 — 2026-11-30 10:18 (+08:00) | 第二阶段安全加固（内核完整性 #5、团队授权贯穿 #6、中继鉴权与会话回收 #8）
+
+- **操作内容**：
+  1. **#5 Camoufox 与 Chromium 内核全链路完整性校验**（`agent/src/kernels.rs`、`install_core.rs`、`bundle.rs`、`ipc.rs`、`desktop/src/components/KernelsView.tsx`、`api.ts`、`i18nPro.ts`）：
+     - 将目录中 6 个内核（2 个 Fury Chromium + 4 个 Camoufox Gecko）全部升级为官方整包 SHA-256（`Sha256Target::Archive`），Gecko 内核保留 `expected_xul_sha256` 二次核验。
+     - 安装/解包阶段生成带摘要自校验的 `.prism-kernel-integrity.json` 清单，覆盖主程序（`camoufox.exe`/`firefox.exe`/`Fury.exe`/`chrome.exe`）、动态库（`.dll`/`.exe`/`.so`/`.dylib`）与特权资源（`omni.ja`）；同时对 ZIP/tar.xz 解包施加路径穿越/Windows 保留名/符号链接/重解析点硬拦截。
+     - 启动解析（`resolve_for_launch`）、`kernels.list` 与新增 `kernels.verify` 在每次启动与列出时均执行全目录哈希与越界扩展库扫描：主程序/依赖篡改、旁路注入未记录 `.dll`、清单篡改或无清单遗留安装均判定为不可启动候选（`corrupted` / `migration_required`），失败安装自动回滚保留 `.previous` 可用版本，UI 提供状态提示与「重新下载并修复」入口。
+  2. **#6 团队授权（`LaunchRestrictions`）贯穿启动、运行期与退出清理**（`shared-rs/src/rbac.rs`、`desktop/src-tauri/src/commands.rs`、`desktop/src/{api.ts,App.tsx,components/Cookies.tsx}`、`agent/src/{gecko_launcher.rs,ipc.rs,unsynced.rs}`）：
+     - 将 `LockGrant.restrictions` 强类型为 `LaunchRestrictions` 并在团队启动时通过 `profile.launch` 传入 Agent。
+     - Agent 对团队启动实施 fail-closed 校验：缺少 `server`/`lock_token`/`inline` 拒绝（`err.teamLockRequired`），缺少 `restrictions` 拒绝（`err.restrictionsMissing`），受限角色携带 `cdp=true` 直接拒绝（`err.cdpDenied`）。
+     - 将 `restrictions` 落入双内核：Chromium 延续 `--fury-lock-devtools`、`--fury-lock-data-export` 与调试端口阻断；Camoufox 通过 `user.js` 禁用 DevTools 策略、远程调试、密码保存、书签导出与 Firefox Sync/扩展安装；运行期 `profile.cookies.export`、`profile.pack`、`page.*` 及桌面端 `export_cookies`/UI 同步按授权拦截。
+     - 在 `Agent::stop()` 中落实 `wipe_on_exit`：包上传成功后立即擦除本地未加密运行目录与 `.version` 标记；上传失败则保留本地恢复目录并写入 `.unsynced.json` 恢复标记。
+  3. **#8 本地中继回环客户端鉴权与全生命周期会话回收**（`agent/Cargo.toml`、`agent/src/relay.rs`、`main.rs`、`ipc.rs`）：
+     - 放弃会触发 Chromium 认证弹窗的 HTTP 407 方案，改用每环境独立 Windows Job Object（`AssignProcessToJobObject`）配合 `GetExtendedTcpTable`（`TCP_TABLE_OWNER_PID_CONNECTIONS`）对回环接入端 PID 进行核验（`RelayAuth::profile_only()`）；未绑定浏览器前及同机未授权进程/兄弟环境进程连接一律直接断口拒绝，不触及上游代理（`Via`/`loopback` 限于当前进程 PID）。
+     - 以基于 `tokio::sync::watch` 的 `RelayHandle`（含 `shutdown()` 与 `revoke_active_sessions()`）替换游离 `tokio::spawn` 任务：监听循环与每个已建立的长连接/双向转发协程统一纳入取消域；在 `Agent::stop()`、`Running::drop`、`gateway.stop`、`gateway.tripProfile`、`profiles.gatewayBindingClear` 与 `profiles.gatewayHotSwitch` 时立即中断在途长连接、停止监听并终结所属浏览器 Job Object。
+- **验证结果**：
+  - Rust 5-crate 全量回归测试（`. .\scripts\use-project-cache.ps1; cargo test -p fury-agent -p fury-shared -p fury-platform -p fury-server -p fury-desktop`）：
+    - `fury-agent`：`330 passed; 0 failed; 3 ignored`（`36.23s`，新增 8 项测试覆盖内核篡改/回滚/迁移、团队 `LaunchRestrictions` 启动拒止与 `wipe_on_exit` 成功/失败落盘、同机未授权拦截、兄弟 Job 隔离与长连接立即回收）
+    - `fury-desktop`：`47 passed; 0 failed`（`54.32s`）
+    - `fury-platform`：`16 passed; 0 failed`（`0.21s`）
+    - `fury-server`：`61 passed; 0 failed`（`1.88s`）
+    - `fury-shared`：`132 passed; 0 failed`（`74.39s`）
+  - 桌面前端构建检查（`desktop`: `pnpm run build` / `tsc --noEmit && vite build`）：`119 modules` 编译通过，零错误（`5.37s`）。
+  - 隐私扫描（`git grep -n -I -E` 检查 `agent/src`、`desktop/src`、`desktop/src-tauri/src`、`shared-rs/src`）：`PRIVACY_EXIT=1`（零命中）。
+- **Git Commit**：
+  - `checkpoint/28-phase2-kernel-rbac-relay-isolation`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #33 — 2026-11-30 10:56 (+08:00) | 第三阶段安全加固（#7 Windows WFP 系统级出站隔离、降权启动与双模式可见性）
+
+- **操作内容**：
+  1. **Windows 降权与载体句柄安全继承**（`platform-rs/Cargo.toml`、`platform-rs/src/{carrier.rs,perms.rs,process.rs}`）：
+     - 在 `process.rs` 引入统一进程句柄 `ManagedChild`（兼容标准 `Child` 与 Win32 `Win32Child`，并补充 `Debug`/`try_wait`/`kill` 及 `ask_to_close` 适配）、当前/目标进程特权检查（`current_process_privilege` / `inspect_pid_privilege`）与 `spawn_unprivileged`。
+     - 当 Agent 以管理员/高完整性权限运行时，`spawn_unprivileged` 通过 `CreateRestrictedToken(LUA_TOKEN | DISABLE_MAX_PRIVILEGE)`、`WinMediumLabelSid`（Medium 完整性等级）与 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 仅显式继承 `Carrier` 配置/密钥管道句柄并以 `CreateProcessAsUserW` 拉起浏览器，防止继承高权限令牌。
+  2. **Windows Filtering Platform（WFP）动态出站隔离策略**（`platform-rs/src/{wfp.rs,lib.rs}`）：
+     - 新增 `probe_availability()` 与 `WfpPolicyManager`（`FwpmEngineOpen0` 动态会话 + 专用 SubLayer + `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6` 事务化规则），针对目标内核可执行路径下发出站全阻断，仅放行 `127.0.0.1:<relay_port>` 回环中继端口及已绑定兄弟环境回环端口，并在退出/释放时自动清理规则。
+  3. **Agent 双模式编排与 Fail-Closed 启动保护**（`shared-rs/src/overrides.rs`、`agent/src/{client_net.rs,rekey.rs,launcher.rs,gecko_launcher.rs,relay.rs,ipc.rs}`）：
+     - 在 `ClientNetworkSettings` 与环境级 `LaunchPrefs` 增加 `strict_system_isolation` 字段（默认 `false` 便携隔离模式，免提权；设为 `true` 开启严格 WFP 系统级出站隔离）。
+     - Chromium 与 Camoufox 统一经 `fury_platform::spawn_unprivileged` 启动（剥离宿主机 `PROXY_ENV_VARS` 并安全传递临时目录与管道句柄）；在严格模式下，`Agent::launch` 于拉起浏览器前执行 `wfp.register_profile(...)`，若缺少 WFP 权限/初始化失败立即以 `err.wfpRequired` Fail-Closed 拒绝启动，同时在 `status` 与新增 `settings.systemIsolationStatus` RPC 中返回隔离模式、权限及活跃 WFP 环境计数，`WfpCleanupGuard` / `Agent::stop` / `Running::drop` 同步撤销规则。
+  4. **桌面端 WFP 状态可视化与严格模式开关**（`desktop/src-tauri/src/{commands.rs,main.rs}`、`desktop/src/{api.ts,i18nPro.ts,components/Settings.tsx}`）：
+     - 暴露并注册 `system_isolation_status` Tauri 命令与前端 `api.systemIsolationStatus()`；在设置页网络模块网关区块下方新增「系统级出站隔离（Windows WFP）」卡片，展示便携/严格状态徽章、当前进程特权说明、活跃 WFP 窗口数、受限原因与实时持久化开关。
+- **验证结果**：
+  - Rust 5-crate 全量回归测试（`. .\scripts\use-project-cache.ps1; cargo test -p fury-agent -p fury-shared -p fury-platform -p fury-server -p fury-desktop`）：
+    - `fury-agent`：`332 passed; 0 failed; 3 ignored`（`29.66s`，含 `system_isolation_status_reports_portable_and_strict_modes` 与 `strict_wfp_mode_refuses_launch_fail_closed_when_unprivileged`）
+    - `fury-desktop`：`47 passed; 0 failed`（`47.77s`）
+    - `fury-platform`：`19 passed; 0 failed`（`0.28s`，含降权继承 `Carrier` 句柄与便携/严格 WFP 单元测试）
+    - `fury-server`：`61 passed; 0 failed`（`1.97s`）
+    - `fury-shared`：`132 passed; 0 failed`（`84.30s`）
+    - Doc-tests（`fury_platform`、`fury_shared`）：`0 failed`
+  - 桌面前端构建检查（`desktop`: `npm run build` / `tsc --noEmit && vite build`）：`119 modules transformed`，`3.06s` 构建通过，退出码 `0`。
+  - 隐私扫描（`git grep -n -I -E` 检查 `platform-rs/src`、`agent/src`、`desktop/src`、`desktop/src-tauri/src`、`shared-rs/src`）：退出码 `1`（零命中）。
+- **Git Commit**：
+  - `checkpoint/29-phase3-windows-wfp-and-deelevate`（本地 `main`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #34 — 2026-11-30 11:26 (+08:00) | 本地 Release 打包（`v0.7.5.2`）与脱敏公开仓库发布（`prism`）
+
+- **操作内容**：
+  1. **桌面依赖锁定校验与 Go 网关全量单测**：
+     - 运行 `services/net-gateway` 全量 Go 单元测试（`go test ./...`）通过；
+     - 在 `desktop/` 执行 `npm ci`，使本地 `@tauri-apps/api` / `@tauri-apps/cli` 严格恢复为 `package-lock.json` 与 `Cargo.lock` 一致的 `2.12.4` / `2.12.5`，消除 Tauri CLI 主次版本不匹配报错。
+  2. **构建 Windows `v0.7.5.2` Release 二进制与便携包**：
+     - 通过 `scripts/build-portable-release.ps1 -Version "0.7.5.2" -RebuildGateway` 完成全量 Release 编译打包（注入 `PRISM_APP_VERSION=0.7.5.2`）：
+       - `target/release/fury-desktop.exe`（`21,926,912` 字节）
+       - `target/release/fury-agent.exe` 与 `desktop/src-tauri/binaries/fury-agent-x86_64-pc-windows-msvc.exe`（`23,507,968` 字节）
+       - `target/release/mz-net-gateway.exe` 与 `services/net-gateway/bin/mz-net-gateway.exe`（`39,622,656` 字节）
+       - `dist-release/prism-browser-pro-0.7.5.2-windows-x64-portable.zip`（`31,961,579` 字节，SHA-256：`15b20dc6115e669e0fc92e65b89fccba31b57bc1f9679cafa9ac6025b08a265e`）与 `dist-release/latest-portable.json`。
+  3. **公开仓库脱敏发布（`prism` `main` + 标签 `v0.7.5.2`，当轮未执行推送）**：
+     - 原计划随后推送至 `prism`，但该轮在本地提交 `861a9be` 后中断，未实际执行 `prism` 推送与打标；真实对齐推送由 Entry #35 接续完成。
+- **验证结果**：
+  - `services/net-gateway` Go 测试（`go test ./...`）：`internal/api`（`3.312s`）、`internal/guard`（`1.848s`）、`internal/probe`（`0.996s`）、`internal/router`（`1.386s`）、`internal/subscription`（`0.713s`）全部 `ok`。
+  - `scripts/build-portable-release.ps1` 构建退出码 `0`（前端 `vite build` 119 modules `3.42s`，Rust Release 全量编译及打包无错）。
+  - 全仓库隐私扫描（本机用户路径、盘符路径、个人邮箱及测试订阅关键字）：零命中。
+- **Git Commit / Tag**：
+  - 本地提交：`checkpoint/30-release-v0.7.5.2`（本地 `main`，实际 `prism` 推送已延后并合并入 Entry #35）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```
+
+---
+
+## Entry #35 — 2026-12-01 15:46 (+08:00) | 整合断流/内置代理加固、修正测试与四段式版本握手，重编发布 `v0.7.5.2`
+
+- **操作内容**：
+  1. **合入 Codex 6 项功能/防泄漏修复与协作约束**（`AGENTS.md`、`CONTRIBUTING.md`、`docs/network-egress-architecture.md`、`shared-rs/src/api.rs`、`services/net-gateway/**`、`agent/src/**`、`desktop/**`）：
+     - **Chrome 158 完整性状态透传**：在 `Agent` 状态与桌面 `Shell` 增加 `core_integrity_status`（区分 `migration_required` 与 `corrupted`），损坏或缺失清单时引导进入「内核管理」修复而不误提示重复下载。
+     - **批量体检分批与动态超时**：`subscriptions.probeNodes` 按每批最多 24 个节点分批并发探测，桌面端 `answer_within` 按批数动态放宽 IPC 超时预算（126 节点 → 390s），消除大订阅体检超时报错。
+     - **`fury.invalid` 开始页持久令牌 + 独立 `RuntimeTmpDir`**：为每个环境持久化 `.fury-start-page-token`（只读迁移旧 `History`），探测探针保持每次生成；Chromium/Gecko 每次启动分配独立按启动隔离的 `runtime-tmp`（`RuntimeTmpDir` RAII 清理），避免 BITS 遗留锁文件引发 Windows `os error 32`。
+     - **软件专用「内置代理（sing-box）」**：新增 `/v1/client-proxy` 带认证回环入口与桌面端 Fail-Closed 延迟客户端构造（`client_net.rs`、`commands.rs`、`Settings.tsx`、`server.go`），确保软件自身更新、内核下载与订阅同步严格走所选节点。
+     - **窗口节点失联断流与 IPv4 优先检测**：窗口网关路由固定 `strict_global`（移除前端绕行/白名单分流选项）、代理窗口禁用 `localhost`/`@local` 导航直连、网关上游强制 SOCKS5 认证校验、商店扩展下载借用临时严格窗口租约、Chromium 追加 `--component-updater=disable-background-downloads` 与非代理 UDP WebRTC 偏好、全局 WFP 强制不可被单环境配置取消；「检测本地网络」优先使用 IPv4 探测并在全失败后回退 IPv6。
+  2. **修复回归测试失败与四段式版本握手对齐**：
+     - 更新 `agent/src/relay.rs` 中 `a_login_redirect_to_localhost_reaches_the_app_and_a_page_fetch_does_not` 改为显式使用 `Upstream::Direct` 验证直连环境的本机回调放行（代理环境拒绝本机导航已由 `proxy_failure_does_not_open_a_local_navigation_route` 覆盖）。
+     - 在 `agent/src/main.rs` 新增 `app_version()` 统一读取 `PRISM_APP_VERSION` 并接入 `ipc.rs`（`status`）、`mcp.rs` 与 CLI 帮助；同步更新 `desktop/src-tauri/src/agent.rs` `retire_other_version()` 使用 `crate::update::current_version()` 比对，彻底消除四段式小版本升级后桌面端自报 `0.7.5` 或无法自动替换后台旧 Agent 的问题。
+     - 在 `.gitignore` 补充 `/docs/handoff-*.md`，使本地跨工具交接笔记不进入版本控制与公开仓库。
+  3. **重编对齐 Windows `v0.7.5.2` 便携版全套产物并发布 `prism`**：
+     - 注入 `PRISM_APP_VERSION=0.7.5.2` 执行 `scripts/build-portable-release.ps1 -Version "0.7.5.2" -RebuildGateway`：
+       - `target/release/fury-desktop.exe`（`21,980,672` 字节，SHA-256：`a60321f120c5416950fac14e3da9beb3710edcc091f69c922ea58acb4da3e937`，内置 `0.7.5.2`）
+       - `target/release/fury-agent.exe` 与 `desktop/src-tauri/binaries/fury-agent-x86_64-pc-windows-msvc.exe`（均 `23,607,808` 字节，SHA-256：`c30c426311c515bb427218c977dfc2d1e13108800a60b25be95a3518a89d77df`，运行时输出 `fury-agent 0.7.5.2`）
+       - `target/release/mz-net-gateway.exe`、`desktop/src-tauri/binaries/mz-net-gateway.exe` 与 `services/net-gateway/bin/mz-net-gateway.exe`（均 `39,627,264` 字节，SHA-256：`7d2d7ea43e032907b4ac453247f419a20a237ed1f0fd5fbe0267db8141e50c1e`）
+       - `dist-release/prism-browser-pro-0.7.5.2-windows-x64-portable.zip`（`32,010,953` 字节，SHA-256：`fe564fc1440e3d0310db34099bb964565e17144c4286c85b81e37cf6b7498063`）与 `dist-release/latest-portable.json`（`"version": "0.7.5.2"`）。
+     - 基于本地 `main^{tree}` 使用隐私邮箱 `losearchcode@users.noreply.github.com` 生成单次脱敏提交 `prism-publish` 与附注标签 `v0.7.5.2`，推送至远端 `prism` 触发 GitHub Actions 发布流水线。
+- **验证结果**：
+  - Rust 5-crate 全量回归测试（`cargo test -p fury-agent -p fury-shared -p fury-platform -p fury-server -p fury-desktop`）：
+    - `fury-agent`：`338 passed; 0 failed; 3 ignored`（`30.98s`）
+    - `fury-desktop`：`48 passed; 0 failed`（`60.56s`）
+    - `fury-platform`：`19 passed; 0 failed`（`0.27s`）
+    - `fury-server`：`61 passed; 0 failed`（`2.30s`）
+    - `fury-shared`：`132 passed; 0 failed`（`88.26s`）
+    - Doc-tests（`fury_platform`、`fury_shared`）：`0 failed`
+  - `services/net-gateway` Go 测试（`go test ./...`）5 个包全部 `ok`；桌面 `npx tsc --noEmit` 与 Release `vite build`（119 modules，`4.90s`）通过。
+  - 全仓库隐私扫描（本机用户路径、盘符路径、个人邮箱及测试订阅关键字）：零命中。
+- **Git Commit / Tag**：
+  - 本地提交：`checkpoint/31-codex-hardening-version-sync-v0.7.5.2`（本地 `main`）
+  - 公开仓库发布 Tag：`v0.7.5.2`（remote `prism`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```

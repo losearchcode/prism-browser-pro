@@ -120,6 +120,40 @@ pub fn install(src: &Path) -> Result<PathBuf> {
     ensure_executable(&leaf)?;
     let version = probe_version(&leaf)?;
 
+    if src.is_file() {
+        if let Some(default_item) = crate::kernels::find_catalog(crate::kernels::DEFAULT_KERNEL_ID) {
+            if !default_item.expected_sha256.is_empty() {
+                use sha2::Digest;
+                use std::io::Read;
+                if let Ok(mut f) = std::fs::File::open(src) {
+                    let mut hasher = sha2::Sha256::new();
+                    let mut buf = vec![0u8; 1 << 20];
+                    let mut ok = true;
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => hasher.update(&buf[..n]),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let actual = hex::encode(hasher.finalize());
+                        if actual.eq_ignore_ascii_case(&default_item.expected_sha256) {
+                            crate::kernels::write_integrity_manifest(
+                                &staging,
+                                &default_item,
+                                &leaf,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 
     // Only now is the old one worth losing.
     let previous = dest.with_extension("previous");

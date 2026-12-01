@@ -145,6 +145,11 @@ mod win {
         Ok(copy_sid(sid))
     }
 
+    /// Owned copy of the current process user SID for creating restricted tokens.
+    pub fn current_user_sid_bytes() -> io::Result<Vec<u8>> {
+        current_user_sid()
+    }
+
     /// This process's DEFAULT OWNER SID — the one Windows stamps on a kernel
     /// object this process creates when the descriptor does not name one.
     ///
@@ -470,6 +475,11 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{assert_owned_by_this_user, OwnerOnly};
+
+#[cfg(windows)]
+pub(crate) fn current_user_sid_bytes() -> io::Result<Vec<u8>> {
+    win::current_user_sid_bytes()
+}
 
 #[cfg(windows)]
 pub fn owner_only_file(path: &Path) -> io::Result<()> {

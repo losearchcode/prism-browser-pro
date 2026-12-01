@@ -546,6 +546,7 @@ export function SubscriptionsView({
   const [query, setQuery] = useState("");
   const [probingId, setProbingId] = useState<string | null>(null);
   const [showSetup, setShowSetup] = useState(true);
+  const [showSubs, setShowSubs] = useState(true);
   const [editingSub, setEditingSub] = useState<SubscriptionRow | null>(null);
   const [editingNode, setEditingNode] = useState<SubscriptionNodeRow | null>(null);
 
@@ -696,6 +697,16 @@ export function SubscriptionsView({
     [nodes],
   );
 
+  const subNodeCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const n of nodes) {
+      if (n.subscription_id) {
+        counts.set(n.subscription_id, (counts.get(n.subscription_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [nodes]);
+
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
     return nodes.filter((n) => {
@@ -718,14 +729,12 @@ export function SubscriptionsView({
   return (
     <div className="proView">
       <div className="proCard">
-        <div className="proCardHead" style={{ marginBottom: 4 }}>
-          <div style={{ minWidth: 0 }}>
+        <div className="proGwHead">
+          <div style={{ flex: "1 1 auto", minWidth: 0 }}>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
               <strong>{pt("sub.gwStatus")}</strong>
               <span className={`proBadge ${status?.running ? "ok" : "warn"}`}>
-                {status?.running
-                  ? `${pt("sub.gwRunning")} (${status.listen_addr ?? `127.0.0.1:${status.port}`})`
-                  : pt("sub.gwStopped")}
+                {status?.running ? pt("sub.gwRunning") : pt("sub.gwStopped")}
               </span>
               <span className="proBadge accent" title={pt("sub.gwFailClosedTip")}>
                 {pt("sub.gwFailClosed")}
@@ -737,10 +746,13 @@ export function SubscriptionsView({
                 active: status?.active_profiles ?? 0,
                 policy: pt("sub.gwFailClosed"),
               })}
+              {status?.running
+                ? ` · ${status.listen_addr ?? `127.0.0.1:${status.port}`}`
+                : ""}
               {status?.last_error ? ` · ${status.last_error}` : ""}
             </div>
           </div>
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <div className="proGwActions">
             {!status?.running ? (
               <button className="primary" disabled={busy} onClick={() => void startGateway()}>
                 {busy ? pt("sub.gwStarting") : pt("sub.gwStart")}
@@ -832,102 +844,100 @@ export function SubscriptionsView({
 
       {subs.length > 0 && (
         <div className="proCard">
-          <div className="proCardHead">
+          <div className="proCardHead" style={{ marginBottom: showSubs ? undefined : 0 }}>
             <strong>{pt("sub.listTitle", { n: subs.length })}</strong>
+            <button type="button" className="ghost" onClick={() => setShowSubs((v) => !v)}>
+              {showSubs ? pt("sub.toggleSubsHide") : pt("sub.toggleSubsShow")}
+            </button>
           </div>
-          <div className="col" style={{ gap: 8 }}>
-            {subs.map((s) => {
-              const count = nodes.filter((n) => n.subscription_id === s.id).length;
-              const used = s.upload_bytes + s.download_bytes;
-              return (
-                <div key={s.id} className="proSubCard">
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                      <strong>{s.name}</strong>
-                      <span className="proBadge">{pt("sub.nodeCount", { n: count })}</span>
-                      {s.total_bytes > 0 && (
-                        <span className="muted small">
-                          {fmtGb(used)} / {fmtGb(s.total_bytes)}
+          {showSubs && (
+            <div className="col" style={{ gap: 8 }}>
+              {subs.map((s) => {
+                const count = nodes.filter((n) => n.subscription_id === s.id).length;
+                const used = s.upload_bytes + s.download_bytes;
+                return (
+                  <div key={s.id} className="proSubCard">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <strong>{s.name}</strong>
+                        <span className="proBadge">{pt("sub.nodeCount", { n: count })}</span>
+                        {s.total_bytes > 0 && (
+                          <span className="muted small">
+                            {fmtGb(used)} / {fmtGb(s.total_bytes)}
+                          </span>
+                        )}
+                        {s.last_error && (
+                          <span className="proBadge danger" title={s.last_error}>
+                            {s.last_error}
+                          </span>
+                        )}
+                      </div>
+                      <div className="muted small" style={{ marginTop: 2, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                        <span>
+                          {s.last_sync_at
+                            ? pt("sub.lastSync", { time: s.last_sync_at.slice(0, 19).replace("T", " ") })
+                            : pt("sub.neverSync")}
                         </span>
-                      )}
-                      {s.last_error && (
-                        <span className="proBadge danger" title={s.last_error}>
-                          {s.last_error}
-                        </span>
-                      )}
+                        {fmtInterval(s.auto_update_minutes) && (
+                          <span className="proBadge">{fmtInterval(s.auto_update_minutes)}</span>
+                        )}
+                        {s.url && (
+                          <span
+                            className="mono"
+                            title={s.url}
+                            style={{ maxWidth: 380, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", opacity: 0.75 }}
+                          >
+                            {s.url}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="muted small" style={{ marginTop: 2, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-                      <span>
-                        {s.last_sync_at
-                          ? pt("sub.lastSync", { time: s.last_sync_at.slice(0, 19).replace("T", " ") })
-                          : pt("sub.neverSync")}
-                      </span>
-                      {fmtInterval(s.auto_update_minutes) && (
-                        <span className="proBadge">{fmtInterval(s.auto_update_minutes)}</span>
-                      )}
-                      {s.url && (
-                        <span
-                          className="mono"
-                          title={s.url}
-                          style={{ maxWidth: 380, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", opacity: 0.75 }}
-                        >
-                          {s.url}
-                        </span>
-                      )}
+                    <div className="row" style={{ gap: 6 }}>
+                      <button
+                        className="ghost"
+                        disabled={busy}
+                        title={pt("sub.editSub")}
+                        onClick={() => setEditingSub(s)}
+                      >
+                        <Icon name="pencil" size={14} /> {pt("sub.editSub")}
+                      </button>
+                      <button className="ghost" disabled={busy} onClick={() => void syncSub(s.id)}>
+                        <Icon name="refresh" size={14} /> {pt("sub.syncNow")}
+                      </button>
+                      <button
+                        className="ghost"
+                        disabled={busy}
+                        title={pt("sub.deleteSub")}
+                        onClick={() => void removeSub(s.id)}
+                      >
+                        <Icon name="trash" size={14} />
+                      </button>
                     </div>
                   </div>
-                  <div className="row" style={{ gap: 6 }}>
-                    <button
-                      className="ghost"
-                      disabled={busy}
-                      title={pt("sub.editSub")}
-                      onClick={() => setEditingSub(s)}
-                    >
-                      <Icon name="pencil" size={14} /> {pt("sub.editSub")}
-                    </button>
-                    <button className="ghost" disabled={busy} onClick={() => void syncSub(s.id)}>
-                      <Icon name="refresh" size={14} /> {pt("sub.syncNow")}
-                    </button>
-                    <button
-                      className="ghost"
-                      disabled={busy}
-                      title={pt("sub.deleteSub")}
-                      onClick={() => void removeSub(s.id)}
-                    >
-                      <Icon name="trash" size={14} />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
-      <div className="proFormRow" style={{ justifyContent: "space-between" }}>
-        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-          <button
-            className={filterSub === "all" ? "primary" : "ghost"}
-            onClick={() => setFilterSub("all")}
+      <div className="proNodeFilterBar">
+        <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <Select
+            value={filterSub}
+            aria-label={pt("sub.filterSource")}
+            style={{ minWidth: 210, maxWidth: 300 }}
+            onChange={(e) => setFilterSub(e.target.value)}
           >
-            {pt("sub.filterAll", { n: nodes.length })}
-          </button>
-          <button
-            className={filterSub === "manual" ? "primary" : "ghost"}
-            onClick={() => setFilterSub("manual")}
-          >
-            {pt("sub.filterManual", { n: manualCount })}
-          </button>
-          {subs.map((s) => (
-            <button
-              key={s.id}
-              className={filterSub === s.id ? "primary" : "ghost"}
-              onClick={() => setFilterSub(s.id)}
-            >
-              {s.name} ({nodes.filter((n) => n.subscription_id === s.id).length})
-            </button>
-          ))}
-          <label className="row" style={{ gap: 8, marginLeft: 6, cursor: "pointer" }}>
+            <option value="all">{pt("sub.filterAll", { n: nodes.length })}</option>
+            <option value="manual">{pt("sub.filterManual", { n: manualCount })}</option>
+            {subs.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({subNodeCounts.get(s.id) ?? 0})
+              </option>
+            ))}
+          </Select>
+          <label className="row" style={{ gap: 8, cursor: "pointer", whiteSpace: "nowrap" }}>
             <Switch
               checked={orphanOnly}
               label={pt("sub.filterOrphan")}
@@ -938,7 +948,7 @@ export function SubscriptionsView({
         </div>
         <input
           type="search"
-          style={{ flex: "1 1 280px", minWidth: 260, maxWidth: 400 }}
+          style={{ flex: "1 1 260px", minWidth: 220, maxWidth: 420 }}
           placeholder={pt("sub.searchPlaceholder")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}

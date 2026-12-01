@@ -359,7 +359,7 @@ pub async fn check_update(
         });
     };
 
-    let http = state.http();
+    let http = state.http().await?;
     let manifest = match fetch_portable_manifest(&http, &feed_url).await {
         Ok(m) => m,
         Err(msg) if msg == "UNPUBLISHED" => {
@@ -418,7 +418,7 @@ pub async fn check_upstream_fury(
     };
 
     let res = state
-        .http()
+        .http().await?
         .get(UPSTREAM_FURY_RELEASES)
         .header("User-Agent", format!("PrismBrowserPro/{}", current()))
         .header("Accept", "application/vnd.github+json")
@@ -766,7 +766,7 @@ async fn install_from_feed(
         .effective_feed
         .ok_or_else(|| coded("update_failed", "请先在「设置 → 关于」中配置自己的更新仓库或清单 URL"))?;
 
-    let http = state.http();
+    let http = state.http().await?;
     let manifest = fetch_portable_manifest(&http, &feed_url)
         .await
         .map_err(|e| coded("update_failed", e))?;

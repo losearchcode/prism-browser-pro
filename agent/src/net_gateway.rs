@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use fury_shared::api::{GATEWAY_REQUEST_TIMEOUT, SUBSCRIPTION_PROBE_BATCH_SIZE};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -31,11 +32,10 @@ pub struct GatewayStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GatewayHealth {
-    pub ok: bool,
-    pub sing_box_version: String,
-    pub active_profiles: usize,
+#[derive(Deserialize)]
+struct GatewayHealth {
+    sing_box_version: String,
+    active_profiles: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,11 +119,11 @@ pub struct GatewayParseResponse {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GatewayProbeRequest {
-    pub nodes: Vec<ParsedGatewayNode>,
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GatewayProbeRequest<'a> {
+    pub nodes: &'a [ParsedGatewayNode],
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub probe_url: Option<String>,
+    pub probe_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,6 +188,23 @@ pub struct GatewayBindResponse {
     pub udp_supported: bool,
 }
 
+impl GatewayBindResponse {
+    pub fn window_upstream(&self) -> Result<crate::relay::Upstream> {
+        if self.listen_host != "127.0.0.1" || self.listen_port == 0
+            || !(1..=255).contains(&self.username.len()) || !(1..=255).contains(&self.password.len())
+        {
+            bail!("网关返回了无效的窗口代理端点");
+        }
+        Ok(crate::relay::Upstream::Gateway {
+            port: self.listen_port,
+            auth: crate::relay::Credentials {
+                username: self.username.clone(),
+                password: self.password.clone(),
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewaySwitchRequest {
     pub mode: String,
@@ -232,7 +249,7 @@ impl GatewayClient {
     fn new(port: u16, token: String) -> Result<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(60))
+            .timeout(GATEWAY_REQUEST_TIMEOUT)
             .build()?;
         Ok(Self {
             base_url: format!("http://127.0.0.1:{port}"),
@@ -362,11 +379,13 @@ struct GatewayState {
 
 pub struct NetGatewayManager {
     state: Arc<Mutex<GatewayState>>,
+    client_proxy: Mutex<Option<(String, serde_json::Value, reqwest::Url)>>,
 }
 
 impl NetGatewayManager {
     pub fn new() -> Self {
         Self {
+            client_proxy: Mutex::new(None),
             state: Arc::new(Mutex::new(GatewayState {
                 child: None,
                 #[cfg(windows)]
@@ -452,6 +471,18 @@ impl NetGatewayManager {
         let token = hex::encode(token_bytes);
 
         let mut cmd = Command::new(&bin);
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            cmd.env_remove(var);
+        }
         cmd.args(["--listen", "127.0.0.1:0", "--token-env", "MZ_GATEWAY_TOKEN"])
             .env("MZ_GATEWAY_TOKEN", &token)
             .kill_on_drop(true)
@@ -591,11 +622,47 @@ impl NetGatewayManager {
             .await
     }
 
-    pub async fn probe_nodes(&self, req: &GatewayProbeRequest) -> Result<GatewayProbeResponse> {
-        self.ensure_client()
-            .await?
-            .post_json("/v1/nodes/probe", req)
-            .await
+    pub async fn client_proxy_url(&self, outbound: serde_json::Value) -> Result<reqwest::Url> {
+        let mut cached = self.client_proxy.lock().await;
+        let client = self.ensure_client().await?;
+        if let Some((token, current, url)) = cached.as_ref() {
+            if token == &client.token && current == &outbound {
+                return Ok(url.clone());
+            }
+        }
+        *cached = None;
+        let bound: GatewayBindResponse = client
+            .post_json("/v1/client-proxy", &serde_json::json!({ "outbound": outbound }))
+            .await?;
+        if bound.listen_host != "127.0.0.1" || bound.listen_port == 0
+            || bound.username.is_empty() || bound.password.is_empty()
+        {
+            bail!("内置代理返回了无效的本地端点");
+        }
+        let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{}", bound.listen_port))?;
+        url.set_username(&bound.username).map_err(|_| anyhow::anyhow!("无效的内置代理用户名"))?;
+        url.set_password(Some(&bound.password)).map_err(|_| anyhow::anyhow!("无效的内置代理密码"))?;
+        *cached = Some((client.token, outbound, url.clone()));
+        Ok(url)
+    }
+
+    pub async fn clear_client_proxy(&self) {
+        let mut cached = self.client_proxy.lock().await;
+        *cached = None;
+        if let Some(client) = self.existing_client().await {
+            let _ = client.delete_json::<serde_json::Value>("/v1/client-proxy").await;
+        }
+    }
+
+    pub async fn probe_nodes(&self, req: &GatewayProbeRequest<'_>) -> Result<GatewayProbeResponse> {
+        let client = self.ensure_client().await?;
+        let mut results = Vec::with_capacity(req.nodes.len());
+        for nodes in req.nodes.chunks(SUBSCRIPTION_PROBE_BATCH_SIZE) {
+            let batch = GatewayProbeRequest { nodes, ..*req };
+            let response: GatewayProbeResponse = client.post_json("/v1/nodes/probe", &batch).await?;
+            results.extend(response.results);
+        }
+        Ok(GatewayProbeResponse { results })
     }
 
     pub async fn bind_profile(

@@ -136,6 +136,41 @@ func (g *AntiDriftGuard) StopAll() {
 	}
 }
 
+// CheckExitConstraints enforces strictFail-Closed exit IP and country validation,
+// treating missing fields as validation failures whenever the corresponding check is enabled.
+func CheckExitConstraints(expectedIP, expectedCountry string, blockOnIP, blockOnCountry bool, exit *model.ExitProfile) error {
+	if blockOnIP {
+		actualIP := ""
+		if exit != nil {
+			actualIP = strings.TrimSpace(exit.IP)
+		}
+		if actualIP == "" {
+			return fmt.Errorf("fail-closed: probe response missing required exit ip")
+		}
+		if exp := strings.TrimSpace(expectedIP); exp != "" && !strings.EqualFold(actualIP, exp) {
+			return fmt.Errorf("fail-closed: exit ip drifted (%s != %s)", actualIP, exp)
+		}
+	}
+	if blockOnCountry {
+		actualCC := ""
+		if exit != nil {
+			actualCC = strings.TrimSpace(exit.CountryCode)
+		}
+		if actualCC == "" {
+			return fmt.Errorf("fail-closed: probe response missing required exit country_code")
+		}
+		if exp := strings.TrimSpace(expectedCountry); exp != "" && !strings.EqualFold(actualCC, exp) {
+			return fmt.Errorf("fail-closed: exit country drifted (%s != %s)", actualCC, exp)
+		}
+	}
+	return nil
+}
+
+// ValidateExitConstraints validates an exit probe against BindRequest constraints.
+func ValidateExitConstraints(req model.BindRequest, exit *model.ExitProfile) error {
+	return CheckExitConstraints(req.ExpectedIP, req.ExpectedCountry, req.BlockOnIPChange, req.BlockOnCountryChange, exit)
+}
+
 func (g *AntiDriftGuard) runLoop(
 	ctx context.Context,
 	profileID string,
@@ -197,21 +232,23 @@ func (g *AntiDriftGuard) runLoop(
 			}
 
 			consecutiveFailures = 0
-			ipChanged := blockOnIP && expectedIP != "" && !strings.EqualFold(exit.IP, expectedIP)
-			countryChanged := blockOnCountry && expectedCountry != "" && exit.CountryCode != "" && !strings.EqualFold(exit.CountryCode, expectedCountry)
-
-			if ipChanged || countryChanged {
-				reason := fmt.Sprintf("exit drifted: expected (%s / %s), observed (%s / %s)",
-					expectedIP, expectedCountry, exit.IP, exit.CountryCode)
+			if err := CheckExitConstraints(expectedIP, expectedCountry, blockOnIP, blockOnCountry, exit); err != nil {
+				actualIP, actualCountry := "", ""
+				if exit != nil {
+					actualIP = strings.TrimSpace(exit.IP)
+					actualCountry = strings.TrimSpace(exit.CountryCode)
+				}
+				reason := fmt.Sprintf("exit drifted: expected (%s / %s), observed (%s / %s): %v",
+					expectedIP, expectedCountry, actualIP, actualCountry, err)
 				_ = g.router.TripCircuit(profileID, reason)
 				g.hub.Publish(model.GatewayEvent{
 					Type:      "ip_drifted",
 					ProfileID: profileID,
 					Details: map[string]any{
 						"expected_ip":      expectedIP,
-						"observed_ip":      exit.IP,
+						"observed_ip":      actualIP,
 						"expected_country": expectedCountry,
-						"observed_country": exit.CountryCode,
+						"observed_country": actualCountry,
 						"reason":           reason,
 					},
 				})

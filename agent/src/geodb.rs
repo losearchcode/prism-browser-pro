@@ -83,7 +83,7 @@ async fn refresh_if_stale() -> anyhow::Result<()> {
 /// Download, unpack beside the target, prove it reads, then swap it in. A
 /// reader holding the old file keeps it; the next lookup opens the new one.
 async fn fetch(url: &str, target: &Path) -> anyhow::Result<()> {
-    let client = crate::client_net::build_http_client(std::time::Duration::from_secs(600))?;
+    let client = crate::client_net::build_http_client(std::time::Duration::from_secs(600)).await?;
     let mut response = client.get(url).send().await?.error_for_status()?;
     let dir = target.parent().context("no parent directory")?;
     std::fs::create_dir_all(dir)?;

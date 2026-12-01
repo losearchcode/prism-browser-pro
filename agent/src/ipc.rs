@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -190,7 +191,8 @@ fn reqwest_failure(e: &reqwest::Error) -> (&'static str, String) {
 
 /// A profile that is open right now.
 struct Running {
-    child: std::process::Child,
+    child: fury_platform::ManagedChild,
+    profile_id: String,
     /// Set when this launch came from a team server: what to push back to, and
     /// the version that was pulled, so the upload can refuse to clobber someone
     /// who saved in between.
@@ -221,32 +223,26 @@ struct Running {
     /// then tell the page it has focus while they act on it; see browse.rs.
     background: bool,
     via_gateway: bool,
-    /// Must be aborted explicitly when the profile closes.
-    ///
-    /// Dropping a JoinHandle does not stop the task — tokio detaches it — so
-    /// the first version leaked a listening relay per launch. Each one still
-    /// forwarded to the customer's upstream, so a day of opening and closing
-    /// profiles left a machine full of live exits nothing was using.
-    relay: tokio::task::JoinHandle<()>,
+    restrictions: fury_shared::rbac::LaunchRestrictions,
+    /// Must be shut down explicitly when the profile closes.
+    relay: crate::relay::RelayHandle,
+    wfp: Arc<fury_platform::WfpPolicyManager>,
+    #[allow(dead_code)]
+    wfp_enforced: bool,
+    runtime_tmp: Option<paths::RuntimeTmpDir>,
 }
 
 /// The backstop for an entry that leaves the map by any road but `stop`.
 ///
-/// `stop` is the only teardown -- push, unlock, relay, heartbeat -- and it
-/// aborts both tasks itself. But `profiles.list` used to drop dead entries out
-/// of the map on its own, and a dropped JoinHandle detaches its task: a team
-/// profile closed from its own window just before the shell refreshed its list
-/// kept renewing its lock for as long as the agent lived, its session was never
-/// pushed, and the row said "in use here" with a Close that did nothing and an
-/// Open the server refused (tester, 12.10.2026). The reads no longer remove
-/// anything; this makes the next mistake cost ninety seconds of lock rather
-/// than the afternoon.
+/// `stop` is the only teardown -- push, unlock, relay, heartbeat, WFP -- and it
+/// aborts/shuts down all tasks itself.
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(beat) = self.heartbeat.take() {
             beat.abort();
         }
-        self.relay.abort();
+        self.relay.shutdown();
+        self.wfp.unregister_profile(&self.profile_id);
     }
 }
 
@@ -279,6 +275,21 @@ pub struct Agent {
     exit_when_idle: std::sync::atomic::AtomicBool,
     net_gateway: Arc<crate::net_gateway::NetGatewayManager>,
     kernel_downloads: Arc<Mutex<HashMap<String, crate::kernels::KernelDownloadProgress>>>,
+    wfp: Arc<fury_platform::WfpPolicyManager>,
+}
+
+struct UnbindGatewayOnDrop {
+    gw: Option<Arc<crate::net_gateway::NetGatewayManager>>,
+    profile_id: String,
+}
+
+impl Drop for UnbindGatewayOnDrop {
+    fn drop(&mut self) {
+        if let Some(gw) = self.gw.take() {
+            let id = std::mem::take(&mut self.profile_id);
+            tokio::spawn(async move { gw.unbind_profile_if_running(&id).await });
+        }
+    }
 }
 
 /// A profile's place in [`Agent::opening`], given back when dropped.
@@ -362,16 +373,17 @@ fn start_urls_for(dir: &std::path::Path, configured: &[String], start_page: &str
     if !configured.is_empty() {
         return configured.to_vec();
     }
-    if dir.join("Default").join("Sessions").is_dir() {
+    let chrome_profile = dir.join("Default");
+    if chrome_profile.join("Sessions").is_dir() || chrome_profile.join("Sessions_Encrypted").is_dir() {
         return Vec::new();
     }
-    // The address carries this launch's token — see `Relay::start_url`.
     vec![start_page.to_string()]
 }
 
 impl Agent {
     pub async fn new() -> anyhow::Result<Arc<Self>> {
         paths::ensure_data_dir()?;
+        paths::cleanup_orphan_runtime_tmp_dirs();
         let store = Store::open(&paths::db_path()).await?;
         // Every installation starts with somewhere to put a profile.
         store.default_project().await?;
@@ -423,6 +435,7 @@ impl Agent {
             me: std::sync::OnceLock::new(),
             net_gateway: Arc::new(crate::net_gateway::NetGatewayManager::new()),
             kernel_downloads: Arc::new(Mutex::new(HashMap::new())),
+            wfp: Arc::new(fury_platform::WfpPolicyManager::new()),
         });
         let _ = agent.me.set(Arc::downgrade(&agent));
         Ok(agent)
@@ -488,6 +501,10 @@ impl Agent {
         });
     }
 
+    pub fn init_client_gateway(&self) {
+        crate::client_net::init_client_gateway(self.store.clone(), &self.net_gateway);
+    }
+
     /// Starts the embedded `sing-box` gateway automatically on daemon boot when configured.
     pub fn maybe_autostart_gateway(self: &Arc<Self>) {
         if !crate::client_net::current().gateway_auto_start {
@@ -512,7 +529,7 @@ impl Agent {
 
     /// Open a local profile with its debugging port and warm it.
     async fn farm_local(&self, s: &crate::farm::Start) -> anyhow::Result<()> {
-        self.launch(&s.profile_id, None, None, None, None, true, false, false).await?;
+        self.launch(&s.profile_id, None, None, None, None, None, true, false, false).await?;
         let ws = self
             .running
             .lock()
@@ -554,9 +571,18 @@ impl Agent {
     /// Cheap enough to do per call: a few `exists()` on paths, and a legacy
     /// directory check that returns on its first condition once there is
     /// nothing to move.
-    /// The core to launch: found, and the Chrome this agent claims to be.
+    /// The core to launch: found, verified, and the Chrome this agent claims to be.
     fn core(&self) -> Option<std::path::PathBuf> {
-        crate::core_binary().filter(|exe| crate::core_outdated(exe).is_none())
+        if let Ok(explicit) = std::env::var("FURY_CORE") {
+            let p = std::path::PathBuf::from(explicit);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        crate::kernels::resolve_for_launch(None)
+            .ok()
+            .map(|k| k.binary_path)
+            .filter(|exe| crate::core_outdated(exe).is_none())
     }
 
     /// Nothing open and nothing in flight that this process has to finish:
@@ -784,14 +810,38 @@ impl Agent {
             }
 
             "status" => {
+                let explicit_core = std::env::var("FURY_CORE")
+                    .ok()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists());
+                let (effective_core, integrity_problem) = match explicit_core {
+                    Some(p) => (Some(p), None),
+                    None => tokio::task::spawn_blocking(|| {
+                        use crate::kernels::{verify_kernel, KernelIntegrityStatus, DEFAULT_KERNEL_ID};
+
+                        let Ok(verification) = verify_kernel(DEFAULT_KERNEL_ID) else {
+                            return (None, None);
+                        };
+                        match verification.status {
+                            KernelIntegrityStatus::Verified => (
+                                verification.binary_path.filter(|exe| crate::core_outdated(exe).is_none()),
+                                None,
+                            ),
+                            KernelIntegrityStatus::MigrationRequired | KernelIntegrityStatus::Corrupted => {
+                                (None, Some(verification))
+                            }
+                            KernelIntegrityStatus::NotInstalled => (None, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_default(),
+                };
+                let core_problem = integrity_problem.as_ref()
+                    .and_then(|problem| problem.message.clone())
+                    .or_else(crate::core_lookup_problem);
                 let running = self.running.lock().await;
-                let effective_core = self.core().or_else(|| {
-                    crate::kernels::resolve_for_launch(None)
-                        .ok()
-                        .map(|k| k.binary_path)
-                });
                 Ok(json!({
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": crate::app_version(),
                     "core": effective_core.as_ref().map(|p| p.display().to_string()),
                     // Installed but the wrong Chrome: what it is and what is
                     // needed, for the shell to say so in its own language.
@@ -808,7 +858,8 @@ impl Agent {
                     // not installed one". The shell shows this verbatim: a
                     // stale FURY_CORE and a missing download need opposite
                     // actions, and "no browser found" describes both.
-                    "core_problem": crate::core_lookup_problem(),
+                    "core_problem": core_problem,
+                    "core_integrity_status": integrity_problem.map(|problem| problem.status),
                     // Present always, not only while downloading: the shell
                     // needs to tell "never asked" from "finished" from "failed",
                     // and a field that appears and disappears makes that three
@@ -821,6 +872,7 @@ impl Agent {
                     "log_file": paths::log_file().display().to_string(),
                     "running": running.keys().collect::<Vec<_>>(),
                     "data_dir": paths::data_dir().display().to_string(),
+                    "system_isolation": self.system_isolation_status(),
                 }))
             }
 
@@ -1213,6 +1265,8 @@ impl Agent {
                         skipped.push(json!({ "id": id, "reason": "open" }));
                         continue;
                     }
+                    let mut _gateway_lease = None;
+                    let mut gateway_upstream = None;
                     let route = if let Some(proxy) = inline.get(&id) {
                         Some(proxy.url())
                     } else {
@@ -1220,19 +1274,51 @@ impl Agent {
                             skipped.push(json!({ "id": id, "reason": "no such profile" }));
                             continue;
                         };
-                        let route = profile
-                            .proxy_id
-                            .as_deref()
-                            .and_then(|pid| proxies.iter().find(|p| p.id == pid))
-                            .map(|p| p.url());
-                        if profile.proxy_id.is_some() && route.is_none() {
-                            skipped.push(json!({ "id": id, "reason": "proxy_missing" }));
-                            continue;
+                        let binding = self.store.get_gateway_binding(&id).await?;
+                        if let Some(binding) = binding.as_ref().filter(|binding| binding.mode != "legacy") {
+                            let result = async {
+                                let mut req = self.build_gateway_bind_request(binding).await?;
+                                req.profile_id = format!("__webstore__{}", uuid::Uuid::now_v7());
+                                req.drift_interval_sec = None;
+                                let lease = UnbindGatewayOnDrop {
+                                    gw: Some(Arc::clone(&self.net_gateway)),
+                                    profile_id: req.profile_id.clone(),
+                                };
+                                let bound = self.net_gateway.bind_profile(&req.profile_id, &req).await?;
+                                Ok::<_, anyhow::Error>((bound.window_upstream()?, lease))
+                            }.await;
+                            match result {
+                                Ok((upstream, lease)) => {
+                                    let cache_key = format!("window:{}", lease.profile_id);
+                                    _gateway_lease = Some(lease);
+                                    gateway_upstream = Some(upstream);
+                                    Some(cache_key)
+                                }
+                                Err(e) => {
+                                    skipped.push(json!({ "id": id, "reason": format!("fetch:{e:#}") }));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let route = profile.proxy_id.as_deref()
+                                .and_then(|pid| proxies.iter().find(|p| p.id == pid))
+                                .map(|p| p.url());
+                            if route.is_none() && (profile.proxy_id.is_some() || !profile.allow_no_proxy) {
+                                skipped.push(json!({ "id": id, "reason": "proxy_missing" }));
+                                continue;
+                            }
+                            route
                         }
-                        route
                     };
                     if !fetched.contains_key(&route) {
-                        let got = match crate::webstore::fetch(&ext_id, route.as_deref()).await {
+                        let download = async {
+                            let upstream = match gateway_upstream {
+                                Some(upstream) => Some(upstream),
+                                None => route.as_deref().map(crate::parse_upstream).transpose()?,
+                            };
+                            crate::webstore::fetch(&ext_id, upstream).await
+                        }.await;
+                        let got = match download {
                             Ok(bytes) => match crate::ext::parse(&bytes) {
                                 Ok(parsed) if parsed.id == ext_id => Ok(bytes),
                                 Ok(parsed) => Err(format!("id_mismatch:{}", parsed.id)),
@@ -1966,7 +2052,7 @@ impl Agent {
                     }
                     let is_running = self.running.lock().await.contains_key(&id);
                     if !is_running {
-                        if let Err(e) = self.launch(&id, None, None, None, None, true, false, false).await {
+                        if let Err(e) = self.launch(&id, None, None, None, None, None, true, false, false).await {
                             refused.push(refusal(&id, &e));
                             continue;
                         }
@@ -2012,7 +2098,7 @@ impl Agent {
                     }
                     let is_running = self.running.lock().await.contains_key(&id);
                     if !is_running {
-                        if let Err(e) = self.launch(&id, None, None, None, None, true, false, false).await {
+                        if let Err(e) = self.launch(&id, None, None, None, None, None, true, false, false).await {
                             refused.push(refusal(&id, &e));
                             continue;
                         }
@@ -2475,12 +2561,26 @@ impl Agent {
                     Vec::new()
                 };
 
-                let open = self
-                    .running
-                    .lock()
-                    .await
-                    .get(&id)
-                    .and_then(|r| r.ws_endpoint.clone());
+                let open = {
+                    let running = self.running.lock().await;
+                    if let Some(r) = running.get(&id) {
+                        if !importing && (r.restrictions.lock_data_export || r.restrictions.deny_cdp) {
+                            return Err(Coded {
+                                code: "err.exportDenied",
+                                message: "当前团队授权禁止导出该环境的 Cookie 或数据。".into(),
+                            }
+                            .into());
+                        }
+                        if importing && r.restrictions.deny_cdp {
+                            return Err(Coded {
+                                code: "err.cdpDenied",
+                                message: "当前团队授权禁止通过调试接口写入 Cookie。".into(),
+                            }
+                            .into());
+                        }
+                    }
+                    running.get(&id).and_then(|r| r.ws_endpoint.clone())
+                };
 
                 let (ws, opened_here) = match open {
                     Some(ws) => (ws, false),
@@ -2492,7 +2592,7 @@ impl Agent {
                                  CDP enabled"
                             );
                         }
-                        let out = self.launch(&id, None, None, None, None, true, false, false).await?;
+                        let out = self.launch(&id, None, None, None, None, None, true, false, false).await?;
                         let ws = out
                             .get("ws_endpoint")
                             .and_then(|v| v.as_str())
@@ -2539,7 +2639,14 @@ impl Agent {
                 let id = str_param(&params, "id")?;
                 {
                     let running = self.running.lock().await;
-                    if running.contains_key(&id) {
+                    if let Some(entry) = running.get(&id) {
+                        if entry.restrictions.lock_data_export {
+                            return Err(Coded {
+                                code: "err.exportDenied",
+                                message: "当前团队授权禁止打包或导出该环境的数据。".into(),
+                            }
+                            .into());
+                        }
                         anyhow::bail!(
                             "close the profile first — a browser writes its cookie jar on its \
                              own schedule, and a bundle taken mid-run restores logged out"
@@ -2719,8 +2826,10 @@ impl Agent {
             "profile.launch" => {
                 let server: Option<crate::sync::Server> = params
                     .get("server")
+                    .filter(|v| !v.is_null())
                     .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok());
+                    .map(serde_json::from_value)
+                    .transpose()?;
                 let lock_token = params
                     .get("lock_token")
                     .and_then(|v| v.as_str())
@@ -2729,6 +2838,13 @@ impl Agent {
                 // server rather than in this machine's store.
                 let inline: Option<Profile> = params
                     .get("profile")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                let restrictions: Option<fury_shared::rbac::LaunchRestrictions> = params
+                    .get("restrictions")
+                    .filter(|v| !v.is_null())
                     .cloned()
                     .map(serde_json::from_value)
                     .transpose()?;
@@ -2761,6 +2877,7 @@ impl Agent {
                     lock_token,
                     inline,
                     team,
+                    restrictions,
                     cdp,
                     background,
                     force,
@@ -2776,7 +2893,7 @@ impl Agent {
             "page.navigate" | "page.read" | "page.click" | "page.type" | "page.press" | "page.scroll"
             | "page.upload" | "page.screenshot" => {
                 let id = str_param(&params, "id")?;
-                let ws = {
+                let (ws, background, deny_cdp) = {
                     let mut running = self.running.lock().await;
                     // A browser that has gone is not open, and its entry stays
                     // for the reaper to tear down (see profiles.list).
@@ -2791,10 +2908,16 @@ impl Agent {
                             }
                             .into())
                         }
-                        Some(r) => (r.ws_endpoint.clone(), r.background),
+                        Some(r) => (r.ws_endpoint.clone(), r.background, r.restrictions.deny_cdp),
                     }
                 };
-                let (ws, background) = ws;
+                if deny_cdp {
+                    return Err(Coded {
+                        code: "err.cdpDenied",
+                        message: "当前团队授权禁止启用调试接口（CDP），无法驱动页面自动化。".into(),
+                    }
+                    .into());
+                }
                 let Some(ws) = ws else {
                     return Err(Coded {
                         code: "err.pageNoCdp",
@@ -2863,12 +2986,28 @@ impl Agent {
             // -----------------------------------------------------------------
             "gateway.status" => Ok(serde_json::to_value(self.net_gateway.status().await)?),
             "gateway.start" => Ok(serde_json::to_value(self.net_gateway.start_and_status().await?)?),
-            "gateway.stop" => Ok(serde_json::to_value(self.net_gateway.stop().await?)?),
+            "gateway.stop" => {
+                {
+                    let running = self.running.lock().await;
+                    for entry in running.values() {
+                        if entry.via_gateway {
+                            entry.relay.shutdown();
+                        }
+                    }
+                }
+                Ok(serde_json::to_value(self.net_gateway.stop().await?)?)
+            }
             "gateway.activeProfiles" => Ok(serde_json::to_value(self.net_gateway.list_active_profiles().await?)?),
             "gateway.tripProfile" => {
                 let profile_id = str_param(&params, "profile_id")?;
                 let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("operator tripped circuit");
-                Ok(self.net_gateway.trip_profile(&profile_id, reason).await?)
+                let res = self.net_gateway.trip_profile(&profile_id, reason).await?;
+                if let Some(entry) = self.running.lock().await.get(&profile_id) {
+                    if entry.via_gateway {
+                        entry.relay.revoke_active_sessions();
+                    }
+                }
+                Ok(res)
             }
             "gateway.resetProfile" => {
                 let profile_id = str_param(&params, "profile_id")?;
@@ -2938,8 +3077,8 @@ impl Agent {
                     let resp = self
                         .net_gateway
                         .probe_nodes(&crate::net_gateway::GatewayProbeRequest {
-                            nodes: vec![target],
-                            probe_url: Some(probe_url),
+                            nodes: &[target],
+                            probe_url: Some(&probe_url),
                             timeout_ms: Some(12000),
                             concurrency: Some(1),
                         })
@@ -3047,7 +3186,7 @@ impl Agent {
                 let raw = sub.url.trim();
                 let sync_result: anyhow::Result<(crate::net_gateway::GatewayParseResponse, Option<crate::net_gateway::SubscriptionUserInfo>)> = async {
                     let (parse_req, hdr_info) = if raw.starts_with("http://") || raw.starts_with("https://") {
-                        let client = crate::client_net::build_http_client(std::time::Duration::from_secs(25))?;
+                        let client = crate::client_net::build_http_client(std::time::Duration::from_secs(25)).await?;
                         let resp = client
                             .get(raw)
                             .header("User-Agent", "sing-box/1.14.5 mz-browser-pro")
@@ -3180,10 +3319,10 @@ impl Agent {
                 let resp = self
                     .net_gateway
                     .probe_nodes(&crate::net_gateway::GatewayProbeRequest {
-                        nodes: targets,
-                        probe_url: Some(probe_url),
+                        nodes: &targets,
+                        probe_url: Some(&probe_url),
                         timeout_ms: Some(10000),
-                        concurrency: Some(8),
+                        concurrency: Some(fury_shared::api::SUBSCRIPTION_PROBE_CONCURRENCY),
                     })
                     .await?;
                 self.store.update_node_probe_results(&resp.results).await?;
@@ -3330,6 +3469,11 @@ impl Agent {
             "profiles.gatewayBindingClear" => {
                 let pid = str_param(&params, "profile_id")?;
                 self.store.clear_gateway_binding(&pid).await?;
+                if let Some(entry) = self.running.lock().await.get(&pid) {
+                    if entry.via_gateway {
+                        entry.relay.shutdown();
+                    }
+                }
                 self.net_gateway.unbind_profile_if_running(&pid).await;
                 Ok(json!({ "cleared": true }))
             }
@@ -3352,6 +3496,11 @@ impl Agent {
                     skip_initial_probe: false,
                 };
                 let res = self.net_gateway.switch_profile(&pid, &sw).await?;
+                if let Some(entry) = self.running.lock().await.get(&pid) {
+                    if entry.via_gateway {
+                        entry.relay.revoke_active_sessions();
+                    }
+                }
                 Ok(serde_json::to_value(res)?)
             }
 
@@ -3380,7 +3529,13 @@ impl Agent {
             // -----------------------------------------------------------------
             "kernels.list" => {
                 let counts = self.store.kernel_profile_counts().await.unwrap_or_default();
-                Ok(serde_json::to_value(crate::kernels::list_with_status(&counts))?)
+                let list = tokio::task::spawn_blocking(move || crate::kernels::list_with_status(&counts)).await?;
+                Ok(serde_json::to_value(list)?)
+            }
+            "kernels.verify" => {
+                let kid = str_param(&params, "kernel_id")?;
+                let verification = tokio::task::spawn_blocking(move || crate::kernels::verify_kernel(&kid)).await??;
+                Ok(serde_json::to_value(verification)?)
             }
             "kernels.download" => {
                 let kid = str_param(&params, "kernel_id")?;
@@ -3428,8 +3583,26 @@ impl Agent {
             "settings.clientNetworkSet" => {
                 let input: crate::client_net::ClientNetworkSettings =
                     serde_json::from_value(params)?;
+                let _settings = crate::client_net::CLIENT_NETWORK_CHANGE.lock().await;
+                if input.network_mode.trim().eq_ignore_ascii_case("builtin") {
+                    let id = input.builtin_node_id.as_deref().unwrap_or_default().trim();
+                    if id.is_empty() || !self.store.subscription_node(id).await?.is_some_and(|node| !node.is_orphaned) {
+                        anyhow::bail!("请选择一个有效的内置代理节点");
+                    }
+                }
+                let previous = crate::client_net::current();
                 let saved = crate::client_net::save(&input)?;
+                if previous.network_mode == "builtin"
+                    && (saved.network_mode != "builtin" || saved.builtin_node_id != previous.builtin_node_id)
+                {
+                    self.net_gateway.clear_client_proxy().await;
+                }
                 Ok(serde_json::to_value(saved)?)
+            }
+            "settings.clientNetworkProxy" => {
+                let settings = crate::client_net::current();
+                let url = crate::client_net::builtin_proxy_url(&settings).await?;
+                Ok(json!({ "url": url.as_str(), "compat_mode": settings.compat_mode }))
             }
             "settings.checkLocalNetwork" => {
                 let draft = if params.get("network_mode").is_some() {
@@ -3449,6 +3622,9 @@ impl Agent {
                     None
                 };
                 Ok(serde_json::to_value(crate::client_net::check_proxy_network(draft).await)?)
+            }
+            "settings.systemIsolationStatus" => {
+                Ok(self.system_isolation_status())
             }
 
             other => anyhow::bail!("unknown method {other:?}"),
@@ -3564,8 +3740,8 @@ impl Agent {
             mode: binding.mode.clone(),
             primary_outbound,
             landing_outbound,
-            routing_policy: binding.routing_policy.clone(),
-            bypass_domains: binding.bypass_domains.clone(),
+            routing_policy: "strict_global".to_string(),
+            bypass_domains: Vec::new(),
             block_on_ip_change: binding.check_ip_change,
             block_on_country_change: binding.check_country_change,
             expected_ip: binding.expected_ip.clone(),
@@ -3583,10 +3759,40 @@ impl Agent {
         lock_token: Option<String>,
         inline: Option<Profile>,
         team: Option<TeamKeys>,
+        restrictions: Option<fury_shared::rbac::LaunchRestrictions>,
         cdp: bool,
         background: bool,
         force: bool,
     ) -> anyhow::Result<serde_json::Value> {
+        let is_team_launch = server.is_some() || team.is_some() || lock_token.is_some();
+        let restrictions = if is_team_launch {
+            if server.is_none() || lock_token.is_none() || inline.is_none() {
+                return Err(Coded {
+                    code: "err.teamLockRequired",
+                    message: "团队环境启动缺少服务端连接或有效锁令牌，已拒绝启动。".into(),
+                }
+                .into());
+            }
+            restrictions.ok_or_else(|| Coded {
+                code: "err.restrictionsMissing",
+                message: "团队环境启动缺少服务端授权策略（restrictions），已拒绝启动。".into(),
+            })?
+        } else {
+            restrictions.unwrap_or_else(|| {
+                fury_shared::rbac::LaunchRestrictions::for_perms(
+                    fury_shared::rbac::PermSet::full_profile_work(),
+                )
+            })
+        };
+        if cdp && restrictions.deny_cdp {
+            return Err(Coded {
+                code: "err.cdpDenied",
+                message: "当前团队授权禁止启用调试接口（CDP），已拒绝本次启动。".into(),
+            }
+            .into());
+        }
+        let wants_cdp = cdp && !restrictions.deny_cdp;
+
         let profile_key = team.as_ref().map(|t| t.profile_key);
         let key_generation = team.as_ref().and_then(|t| t.key_generation);
         // The lock is renewed from here, before the exit check and the bundle
@@ -3682,6 +3888,23 @@ impl Agent {
             .is_some_and(|b| b.mode != "legacy" && b.primary_node_id.is_some());
 
         let proxy = profile.proxy.as_ref();
+        if gw_binding
+            .as_ref()
+            .is_some_and(|b| b.mode != "legacy" && b.primary_node_id.is_none())
+        {
+            return Err(Coded {
+                code: "err.noProxy",
+                message: "此环境已启用网关代理模式但主节点缺失，已按 Fail-Closed 策略拒绝启动（不会降级走本地直连或软件代理）".into(),
+            }
+            .into());
+        }
+        if !uses_gateway && profile.proxy_id.is_some() && proxy.is_none() {
+            return Err(Coded {
+                code: "err.noProxy",
+                message: "此环境绑定的代理已不存在或不可用，已按 Fail-Closed 策略拒绝启动（不会降级走本地直连或软件代理）".into(),
+            }
+            .into());
+        }
         if proxy.is_none() && !uses_gateway && (from_server || !profile.allow_no_proxy) {
             return Err(Coded {
                 // Two codes for one sentence, because what to do next differs:
@@ -3722,20 +3945,6 @@ impl Agent {
             );
         }
 
-        struct UnbindGatewayOnDrop {
-            gw: Option<Arc<crate::net_gateway::NetGatewayManager>>,
-            profile_id: String,
-        }
-        impl Drop for UnbindGatewayOnDrop {
-            fn drop(&mut self) {
-                if let Some(gw) = self.gw.take() {
-                    let pid = std::mem::take(&mut self.profile_id);
-                    tokio::spawn(async move {
-                        gw.unbind_profile_if_running(&pid).await;
-                    });
-                }
-            }
-        }
         let mut gw_unbind_guard = UnbindGatewayOnDrop {
             gw: None,
             profile_id: profile.id.clone(),
@@ -3777,14 +3986,7 @@ impl Agent {
                     .as_ref()
                     .or(binding.landing_proxy_id.as_ref())
             ));
-            crate::relay::Upstream::Socks5 {
-                host: bound.listen_host,
-                port: bound.listen_port,
-                auth: Some(crate::relay::Credentials {
-                    username: bound.username,
-                    password: bound.password,
-                }),
-            }
+            bound.window_upstream()?
         } else {
             match proxy {
                 Some(p) => {
@@ -3825,31 +4027,6 @@ impl Agent {
         // through WireGuard, the very same tunnel (`wg_stack::Shared`).
         let has_effective_proxy = via_gateway || proxy.is_some();
         let exit_upstream = has_effective_proxy.then(|| upstream.clone());
-        let relay = crate::relay::Relay::new(upstream).blocking(blocked);
-        let start_page = relay.start_url();
-        let (relay_port, relay_task) = relay.serve(0).await?;
-        struct AbortTaskOnDrop(Option<tokio::task::JoinHandle<()>>);
-        impl Drop for AbortTaskOnDrop {
-            fn drop(&mut self) {
-                if let Some(t) = self.0.take() {
-                    t.abort();
-                }
-            }
-        }
-        let mut relay_guard = AbortTaskOnDrop(Some(relay_task));
-        // The detect-suite probe, on the relay's own loopback address rather
-        // than on `fury.invalid`, and the difference is not cosmetic: loopback
-        // is a potentially trustworthy origin, so the page is a secure context
-        // and `navigator.deviceMemory`, `navigator.gpu`, `enumerateDevices()`
-        // and service workers all exist in it — every one is absent on plain
-        // http, which is why the start page shows "?" for memory. The browser
-        // still reaches the address through the relay (`<-loopback>` removed
-        // the bypass) and the relay recognises its own port. Same token as the
-        // start page; see `Relay::route`.
-        let probe_url = format!(
-            "http://127.0.0.1:{relay_port}/{}/probe/",
-            start_page.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
-        );
 
         // A profile that pins neither its timezone nor its languages follows its
         // exit for both, and both come out of one lookup.
@@ -3930,6 +4107,11 @@ impl Agent {
                     exit_location = facts.location.or(exit_location);
                 }
                 Err(e) => {
+                    if has_effective_proxy && !via_gateway && !force {
+                        anyhow::bail!(
+                            "代理出口检测失败，已按 Fail-Closed 策略拒绝启动（不会回退本机直连/软件代理，也防止以错误的 UTC/语言污染环境）：{e:#}"
+                        );
+                    }
                     tracing::warn!(error = format!("{e:#}"), exit_ms, "could not resolve the proxy exit");
                 }
             }
@@ -4001,6 +4183,9 @@ impl Agent {
         let ui_locale = ctx.ui_locale.clone();
         let mut config = persona.derive_core_config(profile.fp_seed as u64, &ctx);
         profile.overrides.apply_config(&mut config);
+        if has_effective_proxy {
+            config["webrtc"]["ipHandlingPolicy"] = serde_json::json!("disable_non_proxied_udp");
+        }
         if profile.overrides.webrtc != Some(fury_shared::overrides::WebRtcPolicy::Disabled) {
             let effective_webrtc_ip = profile
                 .overrides
@@ -4017,17 +4202,6 @@ impl Agent {
         if let Some(name) = crate::dock::display_name(&profile.name) {
             config["window"] = serde_json::json!({ "profileName": name });
         }
-
-        // Local mode has no roles to enforce: whoever can reach this socket
-        // owns the machine and the data. Restrictions are a team-server concept
-        // and are computed there.
-        let restrictions = fury_shared::rbac::LaunchRestrictions::for_perms(
-            fury_shared::rbac::PermSet::full_profile_work(),
-        );
-        // Asked for, and allowed. A profile whose restrictions deny CDP passes
-        // no flag, so waiting for a file the browser will never write would
-        // stall every such launch for the length of the timeout.
-        let wants_cdp = cdp && !restrictions.deny_cdp;
 
         let dir = paths::profile_dir(&profile.id);
         std::fs::create_dir_all(&dir)?;
@@ -4185,7 +4359,26 @@ impl Agent {
         }
 
         // The profile's own pages on every launch, the start page on the first.
-        let start_urls = start_urls_for(&dir, &profile.start_urls, &start_page);
+        let mut configured_urls = Vec::new();
+        for raw in &profile.start_urls {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            configured_urls.push(crate::launcher::validate_http_start_url(raw)?);
+        }
+        // The team's current bundle has been unpacked before reading the
+        // profile's landing page address.
+        let relay = crate::relay::Relay::new(upstream)
+            .with_auth(crate::relay::RelayAuth::profile_only())
+            .blocking(blocked)
+            .with_profile_start_page(&dir)
+            .await;
+        let start_urls = start_urls_for(&dir, &configured_urls, &relay.start_url());
+        let probe_path = relay.probe_path();
+        let (relay_port, relay_task) = relay.serve(0).await?;
+        // Loopback makes the diagnostic page a secure context for the browser
+        // APIs it tests. Its token belongs to this relay run.
+        let probe_url = format!("http://127.0.0.1:{relay_port}{probe_path}");
 
         // Whatever has been installed for this profile. Read from disk rather
         // than from the database: the directory is what the browser will
@@ -4245,7 +4438,43 @@ impl Agent {
             }
         }
 
-        let child = match resolved_kernel.engine {
+        let runtime_tmp = paths::prepare_runtime_tmp_dir(&profile.id)
+            .context("创建浏览器运行临时目录失败")?;
+
+        let strict_wfp = crate::client_net::current().strict_system_isolation
+            || profile.overrides.launch.as_ref().and_then(|prefs| prefs.strict_system_isolation) == Some(true);
+        let app_paths = browser_app_paths(resolved_kernel.engine, &core);
+        let wfp_enforced = match self.wfp.register_profile(&profile.id, &app_paths, relay_port, strict_wfp) {
+            Ok(enforced) => enforced,
+            Err(e) => {
+                return Err(Coded {
+                    code: "err.wfpRequired",
+                    message: format!(
+                        "已启用系统级严格隔离（Windows WFP），但出站约束初始化失败，已按 Fail-Closed 拒绝启动浏览器：{e}"
+                    ),
+                }
+                .into());
+            }
+        };
+        struct WfpCleanupGuard {
+            wfp: Arc<fury_platform::WfpPolicyManager>,
+            profile_id: String,
+            armed: bool,
+        }
+        impl Drop for WfpCleanupGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.wfp.unregister_profile(&self.profile_id);
+                }
+            }
+        }
+        let mut wfp_guard = WfpCleanupGuard {
+            wfp: Arc::clone(&self.wfp),
+            profile_id: profile.id.clone(),
+            armed: true,
+        };
+
+        let mut child = match resolved_kernel.engine {
             crate::kernels::KernelEngine::Chromium => {
                 if let Some(prefs) = profile.overrides.launch.as_ref() {
                     launcher::prepare_launch_prefs(&dir, prefs);
@@ -4256,6 +4485,7 @@ impl Agent {
                     user_data_dir: &dir,
                     config: &config,
                     relay_port,
+                    protect_proxy_route: has_effective_proxy,
                     extensions: &extensions,
                     restrictions: restrictions.clone(),
                     start_urls: &start_urls,
@@ -4265,12 +4495,14 @@ impl Agent {
                     background,
                     headless: false,
                     launch_prefs: profile.overrides.launch.as_ref(),
+                    runtime_tmp_dir: Some(runtime_tmp.path()),
                 })?
             }
             crate::kernels::KernelEngine::Gecko => crate::gecko_launcher::spawn(
                 &crate::gecko_launcher::GeckoLaunchSpec {
                     binary_path: &core,
                     profile_dir: &dir,
+                    runtime_tmp_dir: runtime_tmp.path(),
                     major_version: resolved_kernel.major_version,
                     persona: &persona,
                     context: &ctx,
@@ -4278,11 +4510,20 @@ impl Agent {
                     start_urls: &start_urls,
                     background,
                     overrides: &profile.overrides,
+                    restrictions,
                 },
             )?,
         };
+        if let Err(e) = relay_task.authorize_browser(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
 
         let pid = child.id();
+        let browser_elevated = fury_platform::inspect_pid_privilege(pid)
+            .map(|p| p.elevated)
+            .unwrap_or(false);
 
         // The address a script attaches to, if one was asked for.
         //
@@ -4312,17 +4553,22 @@ impl Agent {
         // Already beating since the launch began; the running entry owns it now.
         let heartbeat = heartbeat_guard.0.take();
         gw_unbind_guard.gw = None;
-        let relay_task = relay_guard.0.take().expect("relay task active");
+        wfp_guard.armed = false;
 
         self.running.lock().await.insert(
             profile.id.clone(),
             Running {
                 child,
+                profile_id: profile.id.clone(),
                 relay_port,
                 ws_endpoint: cdp_endpoint.as_ref().map(|(_, ws)| ws.clone()),
                 background,
                 via_gateway,
+                restrictions,
                 relay: relay_task,
+                wfp: Arc::clone(&self.wfp),
+                wfp_enforced,
+                runtime_tmp: Some(runtime_tmp),
                 server: server.map(|s| (s, pulled_version)),
                 profile_key,
                 key_generation,
@@ -4346,11 +4592,24 @@ impl Agent {
             }
         }
 
-        tracing::info!(profile = %profile.name, pid, relay_port, "launched");
+        tracing::info!(
+            profile = %profile.name,
+            pid,
+            relay_port,
+            wfp_enforced,
+            browser_elevated,
+            "launched"
+        );
         // The probe address travels with the launch result and is kept on the
         // running entry, so "what does a site see in this profile" can be
         // opened later without a second launch. See docs/16, 5.16.
-        let mut out = serde_json::json!({ "pid": pid, "relay_port": relay_port, "probe_url": probe_url });
+        let mut out = serde_json::json!({
+            "pid": pid,
+            "relay_port": relay_port,
+            "probe_url": probe_url,
+            "wfp_enforced": wfp_enforced,
+            "browser_elevated": browser_elevated,
+        });
         if let Some((port, ws)) = cdp_endpoint {
             out["debug_port"] = serde_json::json!(port);
             out["ws_endpoint"] = serde_json::json!(ws);
@@ -4438,12 +4697,16 @@ impl Agent {
         // The relay goes with the browser whatever happens next -- including a
         // failed upload, which used to return before this line and leave a port
         // forwarding to the customer's proxy with nothing behind it.
-        entry.relay.abort();
+        entry.relay.shutdown();
+        entry.relay.terminate_browser_job();
+        self.wfp.unregister_profile(profile_id);
         if entry.via_gateway {
             self.net_gateway.unbind_profile_if_running(profile_id).await;
         }
+        drop(entry.runtime_tmp.take());
 
         let mut pushed = serde_json::Value::Null;
+        let mut wiped = false;
         if let Some((srv, base)) = entry.server.take() {
             // A server launch always carries a lock; the pair is set together at
             // launch. Refusing here rather than uploading without one keeps the
@@ -4511,7 +4774,11 @@ impl Agent {
             match &pushed_result {
                 Ok(version) => {
                     crate::unsynced::clear(profile_id);
-                    crate::unsynced::record_held(profile_id, *version);
+                    if entry.restrictions.wipe_on_exit {
+                        wiped = wipe_unpacked_profile_dir(profile_id).await;
+                    } else {
+                        crate::unsynced::record_held(profile_id, *version);
+                    }
                 }
                 Err(_) => crate::unsynced::mark(profile_id, base),
             }
@@ -4528,8 +4795,78 @@ impl Agent {
             }
             pushed = serde_json::json!(pushed_result?);
         }
-        Ok(serde_json::json!({ "stopped": true, "uploaded_version": pushed }))
+        Ok(serde_json::json!({ "stopped": true, "uploaded_version": pushed, "wiped": wiped }))
     }
+
+    fn system_isolation_status(&self) -> serde_json::Value {
+        let strict_enabled = crate::client_net::current().strict_system_isolation;
+        let avail = fury_platform::wfp::probe_availability();
+        let active = self.wfp.active_strict_count();
+        let mode = if strict_enabled {
+            "strict_wfp"
+        } else {
+            "portable"
+        };
+        serde_json::json!({
+            "mode": mode,
+            "strict_enabled": strict_enabled,
+            "os_supported": avail.supported_os,
+            "elevated": avail.elevated,
+            "wfp_available": avail.bfe_accessible,
+            "active_wfp_profiles": active,
+            "browser_deelevate_active": avail.elevated,
+            "reason": avail.reason,
+        })
+    }
+}
+
+fn browser_app_paths(
+    engine: crate::kernels::KernelEngine,
+    binary_path: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![binary_path.to_path_buf()];
+    if engine == crate::kernels::KernelEngine::Gecko {
+        if let Some(dir) = binary_path.parent() {
+            let plugin_container = dir.join(if cfg!(windows) {
+                "plugin-container.exe"
+            } else {
+                "plugin-container"
+            });
+            if plugin_container.is_file() {
+                paths.push(plugin_container);
+            }
+        }
+    }
+    paths
+}
+
+async fn wipe_unpacked_profile_dir(profile_id: &str) -> bool {
+    let dir = paths::profile_dir(profile_id);
+    if !dir.exists() {
+        crate::unsynced::clear_held(profile_id);
+        return true;
+    }
+    let mut wiped = false;
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                wiped = true;
+                break;
+            }
+            Err(e) if attempt < 4 => {
+                tracing::debug!(profile = %profile_id, attempt, error = %e, "retrying wipe_on_exit cleanup");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => {
+                tracing::warn!(profile = %profile_id, error = %e, dir = %dir.display(), "wipe_on_exit failed to remove profile dir");
+                break;
+            }
+        }
+    }
+    if wiped {
+        crate::unsynced::clear_held(profile_id);
+    }
+    wiped
 }
 
 /// A config the core will start with, for a browser that loads no page.
@@ -4865,6 +5202,9 @@ mod tests {
             vec!["https://shop.example/".to_string()]
         );
         assert!(start_urls_for(&tmp, &[], "http://fury.invalid/t/").is_empty());
+        std::fs::remove_dir(tmp.join("Default").join("Sessions")).unwrap();
+        std::fs::create_dir_all(tmp.join("Default").join("Sessions_Encrypted")).unwrap();
+        assert!(start_urls_for(&tmp, &[], "http://fury.invalid/t/").is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4985,16 +5325,21 @@ mod exit_check_tests {
         unsafe { std::env::set_var("FURY_HOME", &home) };
         let agent = super::Agent::new().await.expect("an agent in a scratch home");
         #[cfg(windows)]
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "ping -n 2 127.0.0.1 >nul"])
-            .spawn()
-            .unwrap();
+        let child = fury_platform::ManagedChild::from(
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 2 127.0.0.1 >nul"])
+                .spawn()
+                .unwrap(),
+        );
         #[cfg(not(windows))]
-        let child = std::process::Command::new("sleep").arg("1").spawn().unwrap();
+        let child = fury_platform::ManagedChild::from(
+            std::process::Command::new("sleep").arg("1").spawn().unwrap(),
+        );
         agent.running.lock().await.insert(
             "p1".into(),
             super::Running {
                 child,
+                profile_id: "p1".into(),
                 server: None,
                 profile_key: None,
                 key_generation: None,
@@ -5004,7 +5349,13 @@ mod exit_check_tests {
                 ws_endpoint: None,
                 background: false,
                 via_gateway: false,
-                relay: tokio::spawn(async {}),
+                restrictions: fury_shared::rbac::LaunchRestrictions::for_perms(
+                    fury_shared::rbac::PermSet::full_profile_work(),
+                ),
+                relay: crate::relay::RelayHandle::dummy_for_test(),
+                wfp: std::sync::Arc::clone(&agent.wfp),
+                wfp_enforced: false,
+                runtime_tmp: None,
             },
         );
         let flag = || agent.exit_when_idle.load(std::sync::atomic::Ordering::SeqCst);
@@ -5176,7 +5527,7 @@ mod double_launch_tests {
             "timezone": null, "languages": null, "start_urls": [], "last_opened_at": null
         }))
         .unwrap();
-        let launch = || agent.launch("p-double", None, None, Some(profile.clone()), None, false, false, false);
+        let launch = || agent.launch("p-double", None, None, Some(profile.clone()), None, None, false, false, false);
 
         // Boxed, so that dropping it below drops the launch and not a pin.
         let mut first = Box::pin(launch());
@@ -5203,6 +5554,490 @@ mod double_launch_tests {
 
         hold.abort();
         // SAFETY: as above.
+        unsafe { std::env::remove_var("FURY_CORE") };
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn broken_proxy_reference_refuses_launch_even_when_allow_no_proxy_is_true() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-broken-proxy-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        unsafe {
+            std::env::set_var("FURY_HOME", &home);
+        }
+        let agent = super::Agent::new().await.expect("an agent in a scratch home");
+        let persona = crate::personas::all().into_iter().next().expect("a persona").id;
+        let profile: super::Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-broken-proxy",
+            "project_id": null,
+            "name": "broken-proxy",
+            "notes": "",
+            "tags": [],
+            "persona_id": persona,
+            "fp_seed": 1,
+            "proxy_id": "missing-proxy",
+            "proxy": null,
+            "allow_no_proxy": true,
+            "timezone": null,
+            "languages": null,
+            "start_urls": [],
+            "last_opened_at": null
+        }))
+        .unwrap();
+
+        let err = agent
+            .launch("p-broken-proxy", None, None, Some(profile), None, None, false, false, false)
+            .await
+            .expect_err("broken proxy reference must refuse launch");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Fail-Closed") || msg.contains("noProxy"), "{msg}");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn dead_static_proxy_refuses_launch_fail_closed() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-dead-proxy-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        let exe = std::env::current_exe().unwrap();
+        unsafe {
+            std::env::set_var("FURY_HOME", &home);
+            std::env::set_var("FURY_CORE", &exe);
+        }
+        let agent = super::Agent::new().await.expect("an agent in a scratch home");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let persona = crate::personas::all().into_iter().next().expect("a persona").id;
+        let profile: super::Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-dead-proxy",
+            "project_id": null,
+            "name": "dead-proxy",
+            "notes": "",
+            "tags": [],
+            "persona_id": persona,
+            "fp_seed": 1,
+            "proxy_id": "px-dead",
+            "proxy": {
+                "id": "px-dead",
+                "name": "px-dead",
+                "kind": "socks5",
+                "host": "127.0.0.1",
+                "port": dead_port,
+                "username": null,
+                "password": null,
+                "last_country": null,
+                "last_ip": null,
+                "last_timezone": null,
+                "last_location": null,
+                "rotate_url": null,
+                "checker_url": null
+            },
+            "timezone": null,
+            "languages": null,
+            "start_urls": [],
+            "last_opened_at": null
+        }))
+        .unwrap();
+
+        let err = agent
+            .launch("p-dead-proxy", None, None, Some(profile), None, None, false, false, false)
+            .await
+            .expect_err("dead static proxy must refuse launch");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Fail-Closed"), "{msg}");
+
+        unsafe { std::env::remove_var("FURY_CORE") };
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    async fn mock_team_server(
+        push_status: u16,
+        next_version: i32,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let push_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unlock_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p_cnt = push_hits.clone();
+        let u_cnt = unlock_hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let p_cnt = p_cnt.clone();
+                let u_cnt = u_cnt.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let n = match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let first_line = head.lines().next().unwrap_or("");
+                        let content_len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let have_body = buf.len().saturating_sub(header_end);
+                        let mut remaining = content_len.saturating_sub(have_body);
+                        while remaining > 0 {
+                            let to_read = remaining.min(chunk.len());
+                            match stream.read(&mut chunk[..to_read]).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => remaining -= n,
+                            }
+                        }
+
+                        let (status_line, body) = if first_line.contains("/bundle ") {
+                            p_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if push_status == 200 {
+                                ("200 OK", format!(r#"{{"version":{next_version}}}"#))
+                            } else {
+                                ("500 Internal Server Error", r#"{"error":"mock_failure"}"#.into())
+                            }
+                        } else if first_line.contains("/unlock ") {
+                            u_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            ("200 OK", "{}".into())
+                        } else {
+                            ("404 Not Found", "{}".into())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), push_hits, unlock_hits, task)
+    }
+
+    fn dummy_child() -> fury_platform::ManagedChild {
+        #[cfg(windows)]
+        {
+            fury_platform::ManagedChild::from(
+                std::process::Command::new("cmd")
+                    .args(["/C", "exit 0"])
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            fury_platform::ManagedChild::from(std::process::Command::new("true").spawn().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn team_launch_requires_restrictions_and_denies_restricted_cdp() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-team-rbac-launch-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        unsafe { std::env::set_var("FURY_HOME", &home) };
+        let agent = super::Agent::new().await.expect("scratch agent");
+        let persona = crate::personas::all().into_iter().next().expect("persona").id;
+        let profile: super::Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-team-rbac", "project_id": null, "name": "team-rbac", "notes": "", "tags": [],
+            "persona_id": persona, "fp_seed": 1, "proxy_id": null, "proxy": null,
+            "timezone": null, "languages": null, "start_urls": [], "last_opened_at": null
+        }))
+        .unwrap();
+
+        let srv = crate::sync::Server {
+            url: "http://127.0.0.1:9".into(),
+            token: "tok".into(),
+        };
+
+        // Missing restrictions on team launch must fail closed.
+        let err = agent
+            .launch(
+                "p-team-rbac",
+                Some(srv.clone()),
+                Some("lock-1".into()),
+                Some(profile.clone()),
+                None,
+                None,
+                false,
+                false,
+                false,
+            )
+            .await
+            .expect_err("team launch without restrictions must be rejected");
+        assert_eq!(
+            err.downcast_ref::<super::Coded>().map(|c| c.code),
+            Some("err.restrictionsMissing"),
+            "{err:#}"
+        );
+
+        // Operator restrictions must refuse CDP launch before touching lock/bundle/proxy.
+        let op = fury_shared::rbac::LaunchRestrictions::for_perms(
+            fury_shared::rbac::PermSet::operator(),
+        );
+        let err_cdp = agent
+            .launch(
+                "p-team-rbac",
+                Some(srv),
+                Some("lock-1".into()),
+                Some(profile),
+                None,
+                Some(op),
+                true,
+                false,
+                false,
+            )
+            .await
+            .expect_err("team operator launch with cdp=true must be rejected");
+        assert_eq!(
+            err_cdp.downcast_ref::<super::Coded>().map(|c| c.code),
+            Some("err.cdpDenied"),
+            "{err_cdp:#}"
+        );
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn team_stop_enforces_wipe_on_exit_on_push_success_and_keeps_recovery_on_failure() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-team-wipe-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        unsafe { std::env::set_var("FURY_HOME", &home) };
+        let agent = super::Agent::new().await.expect("scratch agent");
+        let team_key = [0x42u8; 32];
+
+        // Case 1: Operator (`wipe_on_exit: true`), push succeeds -> profile_dir and `.version` wiped.
+        let pid_wipe = "p-team-wipe-ok";
+        let dir_wipe = crate::paths::profile_dir(pid_wipe);
+        std::fs::create_dir_all(&dir_wipe).unwrap();
+        std::fs::write(dir_wipe.join("Cookies"), b"session-data").unwrap();
+        let (url_ok, push_ok, unlock_ok, srv_ok) = mock_team_server(200, 7).await;
+        agent.running.lock().await.insert(
+            pid_wipe.into(),
+            super::Running {
+                child: dummy_child(),
+                profile_id: pid_wipe.into(),
+                server: Some((crate::sync::Server { url: url_ok, token: "t".into() }, 6)),
+                profile_key: Some(team_key),
+                key_generation: Some(1),
+                lock_token: Some("lk-1".into()),
+                heartbeat: None,
+                relay_port: 0,
+                ws_endpoint: None,
+                background: false,
+                via_gateway: false,
+                restrictions: fury_shared::rbac::LaunchRestrictions::for_perms(
+                    fury_shared::rbac::PermSet::operator(),
+                ),
+                relay: crate::relay::RelayHandle::dummy_for_test(),
+                wfp: std::sync::Arc::clone(&agent.wfp),
+                wfp_enforced: false,
+                runtime_tmp: None,
+            },
+        );
+        let res_ok = agent.stop(pid_wipe).await.unwrap();
+        assert_eq!(res_ok["wiped"], true, "{res_ok}");
+        assert_eq!(res_ok["uploaded_version"], 7, "{res_ok}");
+        assert!(!dir_wipe.exists(), "profile_dir should be wiped when wipe_on_exit=true");
+        assert_eq!(crate::unsynced::held(pid_wipe), None);
+        assert_eq!(crate::unsynced::base(pid_wipe), None);
+        assert_eq!(push_ok.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(unlock_ok.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv_ok.abort();
+
+        // Case 2: Operator (`wipe_on_exit: true`), push fails -> local recovery copy & unsynced marker kept!
+        let pid_fail = "p-team-wipe-fail";
+        let dir_fail = crate::paths::profile_dir(pid_fail);
+        std::fs::create_dir_all(&dir_fail).unwrap();
+        std::fs::write(dir_fail.join("Cookies"), b"unsent-session").unwrap();
+        let (url_fail, push_fail, unlock_fail, srv_fail) = mock_team_server(500, 0).await;
+        agent.running.lock().await.insert(
+            pid_fail.into(),
+            super::Running {
+                child: dummy_child(),
+                profile_id: pid_fail.into(),
+                server: Some((crate::sync::Server { url: url_fail, token: "t".into() }, 4)),
+                profile_key: Some(team_key),
+                key_generation: Some(1),
+                lock_token: Some("lk-2".into()),
+                heartbeat: None,
+                relay_port: 0,
+                ws_endpoint: None,
+                background: false,
+                via_gateway: false,
+                restrictions: fury_shared::rbac::LaunchRestrictions::for_perms(
+                    fury_shared::rbac::PermSet::operator(),
+                ),
+                relay: crate::relay::RelayHandle::dummy_for_test(),
+                wfp: std::sync::Arc::clone(&agent.wfp),
+                wfp_enforced: false,
+                runtime_tmp: None,
+            },
+        );
+        assert!(agent.stop(pid_fail).await.is_err());
+        assert!(dir_fail.exists(), "recovery profile_dir must survive push failure");
+        assert_eq!(crate::unsynced::base(pid_fail), Some(4));
+        assert_eq!(push_fail.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(unlock_fail.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv_fail.abort();
+
+        // Case 3: Export-allowed member (`wipe_on_exit: false`), push succeeds -> local dir & `.version` kept.
+        let pid_keep = "p-team-keep";
+        let dir_keep = crate::paths::profile_dir(pid_keep);
+        std::fs::create_dir_all(&dir_keep).unwrap();
+        std::fs::write(dir_keep.join("Cookies"), b"kept-session").unwrap();
+        let (url_keep, _, _, srv_keep) = mock_team_server(200, 9).await;
+        agent.running.lock().await.insert(
+            pid_keep.into(),
+            super::Running {
+                child: dummy_child(),
+                profile_id: pid_keep.into(),
+                server: Some((crate::sync::Server { url: url_keep, token: "t".into() }, 8)),
+                profile_key: Some(team_key),
+                key_generation: Some(1),
+                lock_token: Some("lk-3".into()),
+                heartbeat: None,
+                relay_port: 0,
+                ws_endpoint: None,
+                background: false,
+                via_gateway: false,
+                restrictions: fury_shared::rbac::LaunchRestrictions::for_perms(
+                    fury_shared::rbac::PermSet::full_profile_work(),
+                ),
+                relay: crate::relay::RelayHandle::dummy_for_test(),
+                wfp: std::sync::Arc::clone(&agent.wfp),
+                wfp_enforced: false,
+                runtime_tmp: None,
+            },
+        );
+        let res_keep = agent.stop(pid_keep).await.unwrap();
+        assert_eq!(res_keep["wiped"], false, "{res_keep}");
+        assert_eq!(res_keep["uploaded_version"], 9, "{res_keep}");
+        assert!(dir_keep.exists(), "profile_dir should be kept when wipe_on_exit=false");
+        assert_eq!(crate::unsynced::held(pid_keep), Some(9));
+        srv_keep.abort();
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn system_isolation_status_reports_portable_and_strict_modes() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-sys-iso-status-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        unsafe { std::env::set_var("FURY_HOME", &home) };
+        let agent = super::Agent::new().await.expect("scratch agent");
+
+        let st_default = agent.dispatch("settings.systemIsolationStatus", serde_json::json!({})).await.unwrap();
+        assert_eq!(st_default["mode"], "portable");
+        assert_eq!(st_default["strict_enabled"], false);
+        assert_eq!(st_default["active_wfp_profiles"], 0);
+
+        let updated = crate::client_net::ClientNetworkSettings {
+            strict_system_isolation: true,
+            ..Default::default()
+        };
+        crate::client_net::save(&updated).unwrap();
+        let st_strict = agent.dispatch("settings.systemIsolationStatus", serde_json::json!({})).await.unwrap();
+        assert_eq!(st_strict["mode"], "strict_wfp");
+        assert_eq!(st_strict["strict_enabled"], true);
+
+        let _ = crate::client_net::save(&crate::client_net::ClientNetworkSettings::default());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn strict_wfp_mode_refuses_launch_fail_closed_when_unprivileged() {
+        if fury_platform::wfp::probe_availability().bfe_accessible {
+            // Elevated test runner can legitimately initialize WFP; this test pins non-admin fail-closed refusal.
+            return;
+        }
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-wfp-failclosed-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        let exe = std::env::current_exe().unwrap();
+        unsafe {
+            std::env::set_var("FURY_HOME", &home);
+            std::env::set_var("FURY_CORE", &exe);
+        }
+        let agent = super::Agent::new().await.expect("scratch agent");
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let persona = crate::personas::all().into_iter().next().expect("persona").id;
+        let profile: super::Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-strict-wfp",
+            "project_id": null,
+            "name": "strict-wfp",
+            "notes": "",
+            "tags": [],
+            "persona_id": persona,
+            "fp_seed": 1,
+            "proxy_id": "px",
+            "proxy": {
+                "id": "px",
+                "name": "px",
+                "kind": "socks5",
+                "host": "127.0.0.1",
+                "port": dead_port,
+                "username": null,
+                "password": null,
+                "last_country": "US",
+                "last_ip": "1.2.3.4",
+                "last_timezone": "America/New_York",
+                "last_location": "37.77,-122.41",
+                "rotate_url": null,
+                "checker_url": format!("http://127.0.0.1:{dead_port}/ip")
+            },
+            "allow_no_proxy": true,
+            "timezone": "America/New_York",
+            "languages": ["en-US"],
+            "overrides": {
+                "launch": { "strict_system_isolation": true }
+            },
+            "start_urls": [],
+            "last_opened_at": null
+        }))
+        .unwrap();
+
+        let err = agent
+            .launch("p-strict-wfp", None, None, Some(profile), None, None, false, false, true)
+            .await
+            .expect_err("strict WFP without privileges must refuse launch fail-closed");
+        assert_eq!(
+            err.downcast_ref::<super::Coded>().map(|c| c.code),
+            Some("err.wfpRequired"),
+            "{err:#}"
+        );
+
         unsafe { std::env::remove_var("FURY_CORE") };
         std::fs::remove_dir_all(&home).ok();
     }

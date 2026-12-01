@@ -265,6 +265,7 @@ fn main() {
             commands::client_network_check_local,
             commands::client_network_check_system_proxy,
             commands::client_network_check_proxy,
+            commands::system_isolation_status,
             commands::gateway_active_profiles,
             commands::gateway_trip_profile,
             commands::gateway_reset_profile,

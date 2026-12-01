@@ -139,7 +139,7 @@ pub struct Rekeyed {
 /// Killed when dropped: an early return must not leave a headless Chrome
 /// behind holding a copy of somebody's cookies.
 struct Browser {
-    child: std::process::Child,
+    child: fury_platform::ManagedChild,
     ws: String,
     /// The port the browser was told is its proxy. Bound and never accepted
     /// on, so anything it tries to fetch waits and goes nowhere.
@@ -156,6 +156,7 @@ impl Browser {
             user_data_dir: dir,
             config: core.config,
             relay_port: nowhere.local_addr()?.port(),
+            protect_proxy_route: false,
             extensions: &[],
             restrictions: fury_shared::rbac::LaunchRestrictions::for_perms(
                 fury_shared::rbac::PermSet::full_profile_work(),
@@ -167,6 +168,7 @@ impl Browser {
             background: false,
             headless: true,
             launch_prefs: None,
+            runtime_tmp_dir: None,
         })?;
         let mut browser = Self { child, ws: String::new(), _nowhere: nowhere };
         let (_, ws) = crate::ipc::devtools_endpoint(dir).await.ok_or_else(|| {

@@ -43,6 +43,7 @@ const TAB_KEYS = {
   Advanced: "pd.tabAdvanced",
 } as const;
 export type Tab = (typeof TABS)[number];
+export type ProfileTab = Tab;
 
 /** Creating or editing a profile.
  *
@@ -255,8 +256,6 @@ export function ProfileDialog({
   const [gwLandingKind, setGwLandingKind] = useState<"sub_node" | "saved_proxy">("sub_node");
   const [gwLandingNodeId, setGwLandingNodeId] = useState("");
   const [gwLandingProxyId, setGwLandingProxyId] = useState("");
-  const [gwPolicy, setGwPolicy] = useState<"strict_global" | "bypass_cn" | "custom_bypass">("strict_global");
-  const [gwBypassText, setGwBypassText] = useState("");
   const [gwStrictUnique, setGwStrictUnique] = useState(true);
   const [gwAntiDrift, setGwAntiDrift] = useState(true);
   const [pxKind, setPxKind] = useState("socks5");
@@ -386,8 +385,6 @@ export function ProfileDialog({
           setGwLandingKind("sub_node");
           setGwLandingNodeId(b.landing_node_id ?? "");
         }
-        setGwPolicy(b.routing_policy || "strict_global");
-        setGwBypassText((b.bypass_domains ?? []).join("\n"));
         setGwStrictUnique(b.strict_unique_ip ?? true);
         setGwAntiDrift(b.auto_trip_on_drift ?? true);
       }).catch(() => {});
@@ -452,10 +449,8 @@ export function ProfileDialog({
         primary_node_id: gwPrimaryId,
         landing_node_id: gwMode === "chain" && gwLandingKind === "sub_node" ? (gwLandingNodeId || null) : null,
         landing_proxy_id: gwMode === "chain" && gwLandingKind === "saved_proxy" ? (gwLandingProxyId || null) : null,
-        routing_policy: gwPolicy,
-        bypass_domains: gwPolicy === "custom_bypass"
-          ? gwBypassText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)
-          : [],
+        routing_policy: "strict_global",
+        bypass_domains: [],
       });
       setPxCheck({
         ok: r.ok,
@@ -609,10 +604,8 @@ export function ProfileDialog({
             primary_node_id: gwPrimaryId,
             landing_node_id: gwMode === "chain" && gwLandingKind === "sub_node" ? (gwLandingNodeId || null) : null,
             landing_proxy_id: gwMode === "chain" && gwLandingKind === "saved_proxy" ? (gwLandingProxyId || null) : null,
-            routing_policy: gwPolicy,
-            bypass_domains: gwPolicy === "custom_bypass"
-              ? gwBypassText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)
-              : [],
+            routing_policy: "strict_global",
+            bypass_domains: [],
             expected_ip: expectedIp,
             expected_country: expectedCountry,
             strict_unique_ip: gwStrictUnique,
@@ -1136,39 +1129,9 @@ export function ProfileDialog({
                     )}
 
                     <div className="field">
-                      <label htmlFor="gw-policy">{pt("dlg.gwRoutingPolicy")}</label>
-                      <div>
-                        <Select
-                          id="gw-policy"
-                          value={gwPolicy}
-                          onChange={(e) =>
-                            setGwPolicy(
-                              e.target.value as "strict_global" | "bypass_cn" | "custom_bypass",
-                            )
-                          }
-                        >
-                          <option value="strict_global">{pt("dlg.gwPolicyStrict")}</option>
-                          <option value="bypass_cn">{pt("dlg.gwPolicyBypassCn")}</option>
-                          <option value="custom_bypass">{pt("dlg.gwPolicyCustom")}</option>
-                        </Select>
-                      </div>
+                      <label>{pt("dlg.gwRoutingPolicy")}</label>
+                      <span>{pt("dlg.gwPolicyStrict")}</span>
                     </div>
-
-                    {gwPolicy === "custom_bypass" && (
-                      <div className="field">
-                        <label htmlFor="gw-bypass">{pt("dlg.gwBypassDomains")}</label>
-                        <div>
-                          <textarea
-                            id="gw-bypass"
-                            rows={3}
-                            style={{ width: "100%" }}
-                            placeholder="example.com&#10;.cn"
-                            value={gwBypassText}
-                            onChange={(e) => setGwBypassText(e.target.value)}
-                          />
-                        </div>
-                      </div>
-                    )}
 
                     <div className="proSwitchGroup" style={{ marginTop: 4 }}>
                       <SwitchRow

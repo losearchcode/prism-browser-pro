@@ -8,6 +8,12 @@ use uuid::Uuid;
 
 use crate::rbac::{OrgRole, Perm};
 
+pub const GATEWAY_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const SUBSCRIPTION_PROBE_CONCURRENCY: usize = 8;
+// Three rounds fit in one gateway request even when each node uses its full
+// 10-second HTTP budget and the separate SOCKS5 UDP check.
+pub const SUBSCRIPTION_PROBE_BATCH_SIZE: usize = SUBSCRIPTION_PROBE_CONCURRENCY * 3;
+
 // ---------------------------------------------------------------------------
 // Projects & profiles
 // ---------------------------------------------------------------------------

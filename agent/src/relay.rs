@@ -83,6 +83,12 @@ pub enum Upstream {
         port: u16,
         auth: Option<Credentials>,
     },
+    /// A window's authenticated sing-box listener. A reused local port must
+    /// still prove it accepts this binding's credentials.
+    Gateway {
+        port: u16,
+        auth: Credentials,
+    },
     /// No proxy at all: the relay dials out from this machine, and the profile
     /// shows every site the address this machine already has.
     ///
@@ -169,18 +175,394 @@ pub enum RelayError {
     Io(#[from] io::Error),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthPolicy {
+    CurrentProcessOnly,
+    ProfileOnly,
+    AllowAllLocal,
+}
+
+#[cfg(windows)]
+struct ProfileJob(isize);
+
+#[cfg(windows)]
+impl Drop for ProfileJob {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+            }
+        }
+    }
+}
+
+struct RelayAuthState {
+    root_pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<ProfileJob>,
+}
+
+pub struct RelayAuth {
+    policy: AuthPolicy,
+    owner_pid: u32,
+    state: std::sync::Mutex<RelayAuthState>,
+}
+
+impl RelayAuth {
+    pub fn current_process_only() -> Self {
+        Self {
+            policy: AuthPolicy::CurrentProcessOnly,
+            owner_pid: std::process::id(),
+            state: std::sync::Mutex::new(RelayAuthState {
+                root_pid: None,
+                #[cfg(windows)]
+                job: None,
+            }),
+        }
+    }
+
+    pub fn profile_only() -> Self {
+        Self {
+            policy: AuthPolicy::ProfileOnly,
+            owner_pid: std::process::id(),
+            state: std::sync::Mutex::new(RelayAuthState {
+                root_pid: None,
+                #[cfg(windows)]
+                job: None,
+            }),
+        }
+    }
+
+    pub fn allow_all_local() -> Self {
+        Self {
+            policy: AuthPolicy::AllowAllLocal,
+            owner_pid: std::process::id(),
+            state: std::sync::Mutex::new(RelayAuthState {
+                root_pid: None,
+                #[cfg(windows)]
+                job: None,
+            }),
+        }
+    }
+
+    pub fn authorize_browser_pid(&self, pid: u32) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        let job = create_and_assign_profile_job(pid)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.root_pid = Some(pid);
+        #[cfg(windows)]
+        {
+            guard.job = Some(job);
+        }
+        Ok(())
+    }
+
+    pub fn authorize_browser(&self, child: &fury_platform::ManagedChild) -> anyhow::Result<()> {
+        self.authorize_browser_pid(child.id())
+    }
+
+    pub fn terminate_job(&self) {
+        #[cfg(windows)]
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = guard.job.take() {
+                if job.0 != 0 {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                            job.0 as _,
+                            1,
+                        );
+                    }
+                }
+            }
+            guard.root_pid = None;
+        }
+        #[cfg(not(windows))]
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.root_pid = None;
+        }
+    }
+
+    pub fn is_pid_allowed(&self, pid: u32) -> bool {
+        match self.policy {
+            AuthPolicy::AllowAllLocal => true,
+            AuthPolicy::CurrentProcessOnly => pid == self.owner_pid,
+            AuthPolicy::ProfileOnly => {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.root_pid == Some(pid) {
+                    return true;
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(ref job) = guard.job {
+                        return is_pid_in_job(pid, job.0);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    pub fn authorize_connection(&self, peer_addr: SocketAddr, local_port: u16) -> bool {
+        if self.policy == AuthPolicy::AllowAllLocal {
+            return true;
+        }
+        if !peer_addr.ip().is_loopback() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let Some(pid) = lookup_loopback_peer_pid(peer_addr.port(), local_port) else {
+                return false;
+            };
+            self.is_pid_allowed(pid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = local_port;
+            true
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn create_and_assign_profile_job(pid: u32) -> anyhow::Result<ProfileJob> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            anyhow::bail!("创建环境进程 Job Object 失败 ({})", io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            CloseHandle(job);
+            anyhow::bail!("配置环境进程 Job Object 失败: {err}");
+        }
+        let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc.is_null() {
+            let err = io::Error::last_os_error();
+            CloseHandle(job);
+            anyhow::bail!("无法打开浏览器进程 (PID {pid}) 以绑定中继鉴权: {err}");
+        }
+        let ok = AssignProcessToJobObject(job, proc) != 0;
+        let err = io::Error::last_os_error();
+        CloseHandle(proc);
+        if !ok {
+            CloseHandle(job);
+            anyhow::bail!("将浏览器进程 (PID {pid}) 绑定至环境 Job Object 失败: {err}");
+        }
+        Ok(ProfileJob(job as isize))
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn is_pid_in_job(pid: u32, job_raw: isize) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    if job_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return false;
+        }
+        let mut in_job: i32 = 0;
+        let ok = IsProcessInJob(proc, job_raw as _, &mut in_job) != 0;
+        CloseHandle(proc);
+        ok && in_job != 0
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn lookup_loopback_peer_pid(peer_port: u16, local_port: u16) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_CONNECTIONS,
+    };
+    const AF_INET_V4: u32 = 2;
+
+    unsafe {
+        let mut size: u32 = 0;
+        let ret = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET_V4,
+            TCP_TABLE_OWNER_PID_CONNECTIONS,
+            0,
+        );
+        if ret != ERROR_INSUFFICIENT_BUFFER && ret != NO_ERROR {
+            return None;
+        }
+        let min_size = std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>();
+        let mut buf = vec![0u8; (size as usize).max(min_size)];
+        loop {
+            let mut req_size = buf.len() as u32;
+            let res = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut req_size,
+                0,
+                AF_INET_V4,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            );
+            if res == NO_ERROR {
+                break;
+            }
+            if res == ERROR_INSUFFICIENT_BUFFER {
+                buf.resize((req_size as usize).saturating_add(1024).max(min_size), 0);
+                continue;
+            }
+            return None;
+        }
+        if buf.len() < min_size {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let num = table.dwNumEntries as usize;
+        let rows_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let needed = rows_offset.saturating_add(num.saturating_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>()));
+        if needed > buf.len() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), num);
+        let loopback_be = u32::from_ne_bytes([127, 0, 0, 1]);
+        for row in rows {
+            let lport = u16::from_be(row.dwLocalPort as u16);
+            let rport = u16::from_be(row.dwRemotePort as u16);
+            if row.dwLocalAddr == loopback_be
+                && row.dwRemoteAddr == loopback_be
+                && lport == peer_port
+                && rport == local_port
+            {
+                return Some(row.dwOwningPid);
+            }
+        }
+        None
+    }
+}
+
+pub struct RelayHandle {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    session_gen_tx: tokio::sync::watch::Sender<u64>,
+    accept_task: tokio::task::JoinHandle<()>,
+    auth: Arc<RelayAuth>,
+}
+
+impl RelayHandle {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.accept_task.abort();
+    }
+
+    pub fn revoke_active_sessions(&self) {
+        self.session_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    pub fn authorize_browser(&self, child: &fury_platform::ManagedChild) -> anyhow::Result<()> {
+        self.auth.authorize_browser(child)
+    }
+
+    pub fn authorize_browser_pid(&self, pid: u32) -> anyhow::Result<()> {
+        self.auth.authorize_browser_pid(pid)
+    }
+
+    pub fn terminate_browser_job(&self) {
+        self.auth.terminate_job();
+    }
+
+    pub fn auth(&self) -> &Arc<RelayAuth> {
+        &self.auth
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Self {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (session_gen_tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            shutdown_tx,
+            session_gen_tx,
+            accept_task: tokio::spawn(async {}),
+            auth: Arc::new(RelayAuth::current_process_only()),
+        }
+    }
+
+    pub async fn wait(mut self) -> Result<(), tokio::task::JoinError> {
+        // Consume accept_task without triggering Drop shutdown prematurely before await completes.
+        let task = std::mem::replace(&mut self.accept_task, tokio::spawn(async {}));
+        task.await
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn wait_gen_change(rx: &mut tokio::sync::watch::Receiver<u64>, start_gen: u64) {
+    if *rx.borrow() != start_gen {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() != start_gen {
+            return;
+        }
+    }
+}
+
 pub struct Relay {
     upstream: Upstream,
     /// Hosts this profile refuses to talk to. Empty for most profiles, and
     /// then it costs one `is_empty` per connection.
     blocked: std::sync::Arc<crate::blocklist::Blocklist>,
-    /// The secret in the start page's path. See `is_ours`.
+    /// The diagnostic token for this running relay.
     token: String,
+    /// The profile's landing page can be restored by the browser on another run.
+    start_token: String,
     /// Set once by `serve`, read by `is_ours`: the port the probe answers on.
     port: std::sync::OnceLock<u16>,
     /// Lets a check reach a checker on the operator's own network. Never set
     /// for a profile; see `is_local_target` in `handle_client`.
     allow_local: bool,
+    /// Loopback client identity policy bound to this relay instance.
+    auth: Arc<RelayAuth>,
 }
 
 impl Relay {
@@ -190,7 +572,36 @@ impl Relay {
         let token: String = (0..16)
             .map(|_| format!("{:02x}", rand::random::<u8>()))
             .collect();
-        Self { upstream, blocked: Default::default(), token, port: Default::default(), allow_local: false }
+        Self {
+            upstream,
+            blocked: Default::default(),
+            start_token: token.clone(),
+            token,
+            port: Default::default(),
+            allow_local: false,
+            auth: Arc::new(RelayAuth::current_process_only()),
+        }
+    }
+
+    pub(crate) async fn with_profile_start_page(mut self, dir: &std::path::Path) -> Self {
+        let marker = dir.join(".fury-start-page-token");
+        if let Some(token) = read_start_token(&marker) {
+            self.start_token = token;
+            return self;
+        }
+
+        self.start_token = legacy_start_token(dir)
+            .await
+            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        if let Err(error) = save_start_token(&marker, &self.start_token) {
+            tracing::warn!(%error, "could not save the profile's start page token");
+        }
+        self
+    }
+
+    pub fn with_auth(mut self, auth: RelayAuth) -> Self {
+        self.auth = Arc::new(auth);
+        self
     }
 
     /// For a check, not a profile: an IP checker the operator runs on their
@@ -206,7 +617,11 @@ impl Relay {
     /// is forwarded upstream like any other name and fails the way a name that
     /// does not resolve fails through any proxy.
     pub fn start_url(&self) -> String {
-        format!("http://{START_HOST}/{}/", self.token)
+        format!("http://{START_HOST}/{}/", self.start_token)
+    }
+
+    pub(crate) fn probe_path(&self) -> String {
+        format!("/{}/probe/", self.token)
     }
 
 
@@ -228,7 +643,7 @@ impl Relay {
     /// Port 0 asks the OS for a free port, which is what the launcher uses.
     /// The probe's address for the start page's link, once there is a port.
     fn probe_href(&self) -> Option<String> {
-        self.port.get().map(|p| format!("http://127.0.0.1:{p}/{}/probe/", self.token))
+        self.port.get().map(|p| format!("http://127.0.0.1:{p}{}", self.probe_path()))
     }
 
     /// How to name this profile's exit on the start page.
@@ -241,6 +656,7 @@ impl Relay {
         let (host, port, scheme) = match &self.upstream {
             Upstream::Http { host, port, tls, .. } => (host, port, if *tls { "https" } else { "http" }),
             Upstream::Socks5 { host, port, .. } => (host, port, "socks5"),
+            Upstream::Gateway { .. } => return "sing-box".to_string(),
             // The peer's address is in the config the operator pasted and is
             // not a secret, but it is not reached through this struct — and
             // naming the exit is a courtesy, not a contract, so "wireguard" is
@@ -255,36 +671,67 @@ impl Relay {
         format!("{scheme}://{host}:{port}")
     }
 
-    pub async fn serve(self, port: u16) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
+    pub async fn serve(self, port: u16) -> anyhow::Result<(u16, RelayHandle)> {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
         let bound = listener.local_addr()?.port();
         let _ = self.port.set(bound);
+        let auth = Arc::clone(&self.auth);
         let this = Arc::new(self);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (session_gen_tx, session_gen_rx) = tokio::sync::watch::channel(0u64);
+        let shutdown_tx_loop = shutdown_tx.clone();
+        let gen_tx_loop = session_gen_tx.clone();
 
-        let handle = tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
-                let (client, _) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "accept failed");
-                        // Not straight back to accept: at EMFILE the pending
-                        // connection stays queued, the listener stays ready,
-                        // and the loop spins writing this line until a
-                        // descriptor frees up.
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        continue;
+                let (client, peer_addr) = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => break,
+                    res = listener.accept() => match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "accept failed");
+                            // Not straight back to accept: at EMFILE the pending
+                            // connection stays queued, the listener stays ready,
+                            // and the loop spins writing this line until a
+                            // descriptor frees up.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
                     }
                 };
+                if !this.auth.authorize_connection(peer_addr, bound) {
+                    tracing::warn!(peer = %peer_addr, port = bound, "rejected unauthorized local relay client");
+                    continue;
+                }
                 let this = Arc::clone(&this);
+                let mut conn_shutdown = shutdown_tx_loop.subscribe();
+                let start_gen = *gen_tx_loop.borrow();
+                let mut conn_gen = session_gen_rx.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = this.handle_client(client).await {
-                        tracing::debug!(error = %e, "client session ended");
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut conn_shutdown) => {}
+                        _ = wait_gen_change(&mut conn_gen, start_gen) => {}
+                        res = this.handle_client(client) => {
+                            if let Err(e) = res {
+                                tracing::debug!(error = %e, "client session ended");
+                            }
+                        }
                     }
                 });
             }
         });
 
-        Ok((bound, handle))
+        Ok((
+            bound,
+            RelayHandle {
+                shutdown_tx,
+                session_gen_tx,
+                accept_task,
+                auth,
+            },
+        ))
     }
 
     async fn handle_client(&self, mut client: TcpStream) -> Result<(), RelayError> {
@@ -324,7 +771,7 @@ impl Relay {
                 };
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
-                     Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                     Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 client.write_all(response.as_bytes()).await?;
@@ -374,17 +821,12 @@ impl Relay {
         // the names for this machine. A public name that resolves to a local
         // address is caught where names are resolved: `dial`, Direct.
         //
-        // Except what the profile's own lists put there in as many words: a
-        // `@local` entry (fury_shared::domains, "The local network").
-        let local = self.blocked.reached_locally(&host);
-        // And one more exception: the browser itself going to a page on this
-        // machine, which is how a desktop app or CLI signs in (RFC 8252): it
-        // opens the provider's login page, and the provider sends the browser
-        // back to `http://localhost:<port>/…?code=…`, where the app listens.
-        // Refused, the login never finishes (tester, 18.11.2026: "in a normal
-        // browser it works, in Fury it does not"). See `loopback_navigation`
-        // for why a page still cannot use it to look at this machine.
-        let loopback_nav = !local && method != "CONNECT" && loopback_navigation(&method, &host, &head);
+        // An explicitly direct profile may use @local and OAuth callbacks.
+        // A proxy-bound profile must never dial a local service such as the
+        // application's proxy or a system proxy independently of its upstream.
+        let direct = matches!(&self.upstream, Upstream::Direct);
+        let local = direct && self.blocked.reached_locally(&host);
+        let loopback_nav = direct && !local && loopback_navigation(&method, &host, &head);
         if !local && !loopback_nav && !self.allow_local && is_local_target(&host) {
             tracing::debug!(target = %host, "local address refused");
             let _ = client
@@ -480,9 +922,14 @@ impl Relay {
                 let mut s = connect_upstream(phost, *pport).await?;
                 handshake(
                     "SOCKS5",
-                    socks5_connect(&mut s, host, port, auth.as_ref()),
+                    socks5_connect(&mut s, host, port, auth.as_ref(), false),
                 )
                 .await?;
+                Ok(Conn::Tcp(s))
+            }
+            Upstream::Gateway { port: relay_port, auth } => {
+                let mut s = connect_upstream("127.0.0.1", *relay_port).await?;
+                handshake("SOCKS5", socks5_connect(&mut s, host, port, Some(auth), true)).await?;
                 Ok(Conn::Tcp(s))
             }
             // No handshake: there is no proxy to greet. But this is the one
@@ -571,7 +1018,7 @@ impl Upstream {
 /// The relay stops when this is dropped.
 pub struct Via {
     client: reqwest::Client,
-    task: tokio::task::JoinHandle<()>,
+    task: RelayHandle,
 }
 
 impl Via {
@@ -582,13 +1029,14 @@ impl Via {
 
 impl Drop for Via {
     fn drop(&mut self) {
-        self.task.abort();
+        self.task.shutdown();
     }
 }
 
 pub async fn via(upstream: Upstream, timeout: std::time::Duration) -> anyhow::Result<Via> {
     let (port, task) = Relay::new(upstream).reaching_local().serve(0).await?;
     let client = reqwest::Client::builder()
+        .no_proxy()
         .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?)
         .timeout(timeout)
         .build()?;
@@ -604,11 +1052,11 @@ pub async fn loopback(upstream: Upstream) -> anyhow::Result<(String, Loopback)> 
     Ok((format!("http://127.0.0.1:{port}"), Loopback(task)))
 }
 
-pub struct Loopback(tokio::task::JoinHandle<()>);
+pub struct Loopback(RelayHandle);
 
 impl Drop for Loopback {
     fn drop(&mut self) {
-        self.0.abort();
+        self.0.shutdown();
     }
 }
 
@@ -900,9 +1348,13 @@ async fn socks5_connect(
     host: &str,
     port: u16,
     auth: Option<&Credentials>,
+    require_auth: bool,
 ) -> Result<(), RelayError> {
-    // Greeting. Offer no-auth and username/password.
-    let methods: &[u8] = if auth.is_some() { &[0x00, 0x02] } else { &[0x00] };
+    let methods: &[u8] = match (require_auth, auth.is_some()) {
+        (true, _) => &[0x02],
+        (false, true) => &[0x00, 0x02],
+        (false, false) => &[0x00],
+    };
     let mut greeting = vec![0x05, methods.len() as u8];
     greeting.extend_from_slice(methods);
     s.write_all(&greeting).await?;
@@ -936,7 +1388,7 @@ async fn socks5_connect(
     }
 
     match resp[1] {
-        0x00 => {}
+        0x00 if !require_auth => {}
         0x02 => {
             let c = auth.ok_or(RelayError::AuthRejected)?;
             let mut req = vec![0x01, c.username.len() as u8];
@@ -947,7 +1399,7 @@ async fn socks5_connect(
 
             let mut ar = [0u8; 2];
             s.read_exact(&mut ar).await?;
-            if ar[1] != 0x00 {
+            if ar[1] != 0x00 || (require_auth && ar[0] != 0x01) {
                 return Err(RelayError::AuthRejected);
             }
         }
@@ -1237,8 +1689,14 @@ impl Relay {
             .strip_prefix("http://")
             .and_then(|r| r.find('/').map(|i| &r[i..]))
             .unwrap_or(target);
-        let path = path.split('?').next().unwrap_or(path);
-        let rest = path.strip_prefix('/')?.strip_prefix(self.token.as_str())?;
+        let path = path.split('?').next().unwrap_or(path).strip_prefix('/')?;
+        if is_ours(&host, None)
+            && matches!(path.strip_prefix(self.start_token.as_str()), Some("" | "/"))
+        {
+            return Some(Route::Start);
+        }
+
+        let rest = path.strip_prefix(self.token.as_str())?;
         Some(match rest {
             "/" | "" => Route::Start,
             "/probe/" | "/probe" => Route::Probe,
@@ -1393,6 +1851,81 @@ pub(crate) const PROBE_SW: &str = include_str!("../../tools/detect-suite/sw-prob
 /// this interception ever failed to fire, the request would fail loudly instead
 /// of quietly reaching a real site of that name.
 pub const START_HOST: &str = "fury.invalid";
+
+fn valid_start_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_start_token(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || crate::paths::is_reparse_or_symlink(&meta) {
+        return None;
+    }
+    let mut token = String::new();
+    std::fs::File::open(path).ok()?.take(33).read_to_string(&mut token).ok()?;
+    valid_start_token(&token).then_some(token)
+}
+
+async fn legacy_start_token(dir: &std::path::Path) -> Option<String> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::ConnectOptions;
+
+    // Older relays generated a new URL on every run. Chromium records the old
+    // landing URL in History, even if the saved tab data is encrypted.
+    let chrome_profile = dir.join("Default");
+    let profile_meta = std::fs::symlink_metadata(&chrome_profile).ok()?;
+    if !profile_meta.is_dir() || crate::paths::is_reparse_or_symlink(&profile_meta) {
+        return None;
+    }
+    let history = chrome_profile.join("History");
+    let meta = std::fs::symlink_metadata(&history).ok()?;
+    if !meta.is_file() || crate::paths::is_reparse_or_symlink(&meta) {
+        return None;
+    }
+
+    let mut db = SqliteConnectOptions::new()
+        .filename(history)
+        .read_only(true)
+        .immutable(true)
+        .connect()
+        .await
+        .ok()?;
+    let prefix = format!("http://{START_HOST}/");
+    let pattern = format!("{prefix}{}/", "[0-9a-f]".repeat(32));
+    // TYPED (1) and AUTO_TOPLEVEL (6) cover address-bar and browser startup
+    // navigations. Ignore links, subframes and redirects from web content.
+    let url = sqlx::query_scalar::<_, String>(
+        "SELECT urls.url FROM urls WHERE urls.url GLOB ?
+         AND EXISTS (
+             SELECT 1 FROM visits WHERE visits.url = urls.id
+             AND (visits.transition & 0xff) IN (1, 6)
+             AND (visits.transition & 0xc0000000) = 0
+         )
+         ORDER BY urls.last_visit_time DESC LIMIT 1",
+    )
+    .bind(pattern)
+    .fetch_optional(&mut db)
+    .await
+    .ok()??;
+    let token = url.strip_prefix(&prefix)?.strip_suffix('/')?;
+    valid_start_token(token).then(|| token.to_owned())
+}
+
+fn save_start_token(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let pending = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&pending)?;
+    let written = file.write_all(token.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&pending, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(pending);
+    }
+    result
+}
 
 fn parse_request_line(head: &str) -> Option<(String, String)> {
     let line = head.lines().next()?;
@@ -1883,7 +2416,7 @@ mod tests {
         // fire first and the test would pass for the wrong reason.
         let mut s = TcpStream::connect((host.as_str(), port)).await.unwrap();
 
-        match handshake("SOCKS5", socks5_connect(&mut s, "example.com", 443, None)).await {
+        match handshake("SOCKS5", socks5_connect(&mut s, "example.com", 443, None, false)).await {
             Err(RelayError::WrongProtocol { expected, saw }) => {
                 assert_eq!(expected, "SOCKS5");
                 assert!(saw.contains("said nothing"), "{saw}");
@@ -1944,7 +2477,7 @@ mod tests {
         let answer = connect_through(rport, &format!("127.1:{port}")).await;
         assert!(answer.starts_with("HTTP/1.1 502"), "{answer:?}");
         assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
-        task.abort();
+        task.shutdown();
     }
 
     /// The case that was measured: a public DNS name whose answer is a
@@ -1980,7 +2513,7 @@ mod tests {
         let answer = connect_through(port, &format!("{name}:{tport}")).await;
         assert!(answer.starts_with("HTTP/1.1 502"), "{answer:?}");
         assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "{name} reached the LAN");
-        task.abort();
+        task.shutdown();
 
         // The control: named in a @local list, the same name does open.
         let list = std::sync::Arc::new(crate::blocklist::Blocklist::parse(&format!("@local\n{name}\n")));
@@ -1988,7 +2521,7 @@ mod tests {
         let answer = connect_through(port, &format!("{name}:{tport}")).await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
         assert_eq!(settled(&reached, 1).await, 1);
-        task.abort();
+        task.shutdown();
     }
 
     /// And a public name with a public answer still dials, from the address
@@ -2148,7 +2681,7 @@ mod tests {
         let allowed = ask(port, "example.com").await;
         assert!(allowed.starts_with("HTTP/1.1 502"), "{allowed:?}");
 
-        task.abort();
+        task.shutdown();
     }
 
 
@@ -2210,53 +2743,49 @@ mod tests {
         // The control: an ordinary host does go to the proxy.
         let _ = connect_through(port, "example.com:443").await;
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        task.abort();
+        task.shutdown();
     }
 
-    /// The whole feature, end to end: a private address of this machine,
-    /// named in a `@local` list, is dialled directly and the proxy is not
-    /// asked. Unlisted, the same address is refused as before.
-    ///
-    /// Needs this machine to have a private address on some interface, which
-    /// a laptop on any home or office network does. Without one there is
-    /// nothing to dial, and the test says so instead of passing quietly.
     #[tokio::test]
-    async fn a_listed_private_address_is_dialled_from_this_machine() {
-        // The source address the OS would use toward a private network. No
-        // packet is sent: a UDP connect only picks the route.
-        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let ip = match probe.connect("10.255.255.254:9").and_then(|_| probe.local_addr()) {
-            Ok(a) if fury_shared::domains::is_private_network(a.ip()) => a.ip(),
-            other => {
-                eprintln!("SKIPPED: no private address on this machine ({other:?})");
-                return;
-            }
-        };
-        let target = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
-        let tport = target.local_addr().unwrap().port();
-        let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let r = reached.clone();
-        tokio::spawn(async move {
-            while let Ok((s, _)) = target.accept().await {
-                r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                std::mem::forget(s);
-            }
-        });
-
+    async fn proxy_failure_does_not_open_a_local_navigation_route() {
+        let local_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local_proxy.local_addr().unwrap();
         let (upstream, hits) = counting_upstream().await;
-        let list = std::sync::Arc::new(crate::blocklist::Blocklist::parse(&format!("@local\n{ip}\n")));
-        let (port, task) = Relay::new(upstream.clone()).blocking(list).serve(0).await.unwrap();
-        let answer = connect_through(port, &format!("{ip}:{tport}")).await;
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
-        assert_eq!(settled(&reached, 1).await, 1);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a local host went to the proxy");
-        task.abort();
-
         let (port, task) = Relay::new(upstream).serve(0).await.unwrap();
-        let answer = connect_through(port, &format!("{ip}:{tport}")).await;
-        assert!(answer.starts_with("HTTP/1.1 502"), "unlisted: {answer:?}");
-        assert_eq!(settled(&reached, 1).await, 1);
-        task.abort();
+        let answer = connect_through(port, "target.invalid:443").await;
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer:?}");
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.read_to_string(&mut answer)).await.unwrap().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), local_proxy.accept()).await.is_err());
+        task.shutdown();
+    }
+
+    #[tokio::test]
+    async fn window_gateway_rejects_an_unauthenticated_reused_port() {
+        let reused_port = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reused_port.local_addr().unwrap().port();
+        let replacement = tokio::spawn(async move {
+            let (mut connection, _) = reused_port.accept().await.unwrap();
+            let mut hello = [0; 3];
+            connection.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [0x05, 0x01, 0x02]);
+            connection.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut payload = Vec::new();
+            connection.read_to_end(&mut payload).await.unwrap();
+            assert!(payload.is_empty());
+        });
+        let window = Relay::new(Upstream::Gateway {
+            port,
+            auth: Credentials { username: "synthetic-user".into(), password: "synthetic-pass".into() },
+        });
+        assert!(window.dial("target.invalid", 443).await.is_err());
+        replacement.await.unwrap();
     }
 
     #[test]
@@ -2338,6 +2867,69 @@ mod tests {
         assert_eq!(r.route(&format!("http://127.0.0.1:4445/{t}/probe/"), ""), None);
     }
 
+    #[tokio::test]
+    async fn a_restored_start_page_survives_relaunch_with_a_new_probe_token() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{ConnectOptions, Connection};
+
+        let dir = std::env::temp_dir().join(format!("fury-start-page-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("Default")).unwrap();
+        let history = dir.join("Default").join("History");
+        let mut db = SqliteConnectOptions::new()
+            .filename(&history)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT NOT NULL, last_visit_time INTEGER);
+             CREATE TABLE visits (url INTEGER, transition INTEGER);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let old_start = format!("http://{START_HOST}/{}/", "a".repeat(32));
+        let page_link = format!("http://{START_HOST}/{}/", "b".repeat(32));
+        sqlx::query("INSERT INTO urls VALUES (1, ?, 1), (2, ?, 2)")
+            .bind(&old_start)
+            .bind(&page_link)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO visits VALUES (1, 6), (2, 0)")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        let first = Relay::new(Upstream::Direct).with_profile_start_page(&dir).await;
+        assert_eq!(first.start_url(), old_start);
+        assert_eq!(first.route(&page_link, ""), None);
+        let old_probe = format!("http://{START_HOST}{}", first.probe_path());
+        assert_eq!(first.route(&old_probe, ""), Some(Route::Probe));
+        std::fs::remove_file(history).unwrap();
+
+        let second = Relay::new(Upstream::Direct).with_profile_start_page(&dir).await;
+        assert_eq!(second.start_url(), old_start);
+        assert_eq!(second.route(&old_probe, ""), None);
+        assert_eq!(
+            second.route(&format!("http://{START_HOST}{}", second.probe_path()), ""),
+            Some(Route::Probe)
+        );
+        let (port, _handle) = second.serve(0).await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!("GET {old_start} HTTP/1.1\r\nHost: {START_HOST}\r\nConnection: close\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("<title>Fury</title>"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn the_start_page_escapes_what_it_prints() {
         // The exit label comes from a proxy hostname the operator typed. It is
@@ -2403,10 +2995,11 @@ mod tests {
         assert_eq!(out, "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     }
 
-    /// The tester's case end to end: a login that ends on
-    /// `http://localhost:<port>/auth/?code=…`. The navigation reaches the
-    /// app on this machine directly (the proxy here is dead, so anything sent
-    /// to it would fail), and a page's fetch to the same port does not.
+    /// The tester's case end to end on a direct profile: a login that ends on
+    /// `http://localhost:<port>/auth/?code=…`. Top-level document navigation
+    /// reaches the app on this machine directly, while a page's subresource or
+    /// iframe request to the same port is blocked (proxied profiles block
+    /// localhost navigation separately; see `proxy_failure_does_not_open_a_local_navigation_route`).
     #[tokio::test]
     async fn a_login_redirect_to_localhost_reaches_the_app_and_a_page_fetch_does_not() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2422,10 +3015,7 @@ mod tests {
                 let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
             }
         });
-        let dead = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let dport = dead.local_addr().unwrap().port();
-        drop(dead);
-        let relay = Relay::new(Upstream::Socks5 { host: "127.0.0.1".into(), port: dport, auth: None });
+        let relay = Relay::new(Upstream::Direct);
         let (rport, task) = relay.serve(0).await.unwrap();
 
         let ask = |extra: &'static str| async move {
@@ -2455,6 +3045,202 @@ mod tests {
         let answer = ask("Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n").await;
         assert!(answer.starts_with("HTTP/1.1 502"), "{answer:?}");
         assert_eq!(seen.lock().unwrap().len(), 1, "a page's request reached the app");
-        task.abort();
+        task.shutdown();
+    }
+
+    #[tokio::test]
+    async fn current_process_only_allows_self_on_loopback() {
+        let (upstream, hits) = counting_upstream().await;
+        let relay = Relay::new(upstream);
+        let (port, handle) = relay.serve(0).await.unwrap();
+
+        let answer = connect_through(port, "example.com:443").await;
+        assert!(
+            answer.starts_with("HTTP/1.1 502") || answer.starts_with("HTTP/1.1 200"),
+            "authorized current process should be handled, got {answer:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn profile_only_rejects_unauthorized_same_host_client_and_isolates_siblings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (upstream, hits) = counting_upstream().await;
+        let relay = Relay::new(upstream).with_auth(RelayAuth::profile_only());
+        let (port, handle) = relay.serve(0).await.unwrap();
+
+        // 1. Before any browser is authorized, even a same-host client in this process is rejected.
+        let mut s1 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = s1
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let n1 = tokio::time::timeout(std::time::Duration::from_secs(2), s1.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n1, 0, "unauthorized unbound relay must drop client without replying");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Bind two separate real child processes into two independent ProfileJobs.
+        let mut child_a = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let mut child_b = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+
+        handle.authorize_browser_pid(child_a.id()).unwrap();
+        let auth_b = RelayAuth::profile_only();
+        auth_b.authorize_browser_pid(child_b.id()).unwrap();
+
+        assert!(handle.auth().is_pid_allowed(child_a.id()));
+        assert!(!handle.auth().is_pid_allowed(child_b.id()));
+        assert!(!handle.auth().is_pid_allowed(std::process::id()));
+        assert!(auth_b.is_pid_allowed(child_b.id()));
+        assert!(!auth_b.is_pid_allowed(child_a.id()));
+
+        // A same-host client from our test PID must still be rejected by profile A's relay.
+        let mut s2 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = s2
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await;
+        let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), s2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n2, 0, "unauthorized test process must be rejected when bound to child_a");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        handle.shutdown();
+        handle.terminate_browser_job();
+        auth_b.terminate_job();
+        let _ = child_a.kill();
+        let _ = child_a.wait();
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+    }
+
+    #[tokio::test]
+    async fn shutdown_severs_active_long_lived_tunnel_and_closes_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Long-lived echo server reached through a local test relay.
+        let echo = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let eport = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match c.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if c.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let relay = Relay::new(Upstream::Direct).reaching_local();
+        let (rport, handle) = relay.serve(0).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", rport)).await.unwrap();
+        client
+            .write_all(format!("CONNECT 127.0.0.1:{eport} HTTP/1.1\r\nHost: 127.0.0.1:{eport}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = client.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"));
+
+        // Verify bidirectional data flows while session is active.
+        client.write_all(b"ping-1").await.unwrap();
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping-1");
+
+        // Teardown must immediately sever the ALREADY-OPEN tunnel AND stop accepting new connections.
+        handle.shutdown();
+
+        let mut eof_buf = [0u8; 16];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), client.read(&mut eof_buf))
+            .await
+            .expect("existing active tunnel must close promptly on shutdown");
+        assert!(matches!(closed, Ok(0) | Err(_)), "expected EOF/reset, got {closed:?}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let new_conn = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::net::TcpStream::connect(("127.0.0.1", rport)),
+        )
+        .await;
+        assert!(
+            matches!(new_conn, Ok(Err(_)) | Err(_)),
+            "new connections after shutdown must fail: {new_conn:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_active_sessions_severs_inflight_tunnel_while_keeping_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let echo = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let eport = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match c.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if c.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let relay = Relay::new(Upstream::Direct).reaching_local();
+        let (rport, handle) = relay.serve(0).await.unwrap();
+
+        let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", rport)).await.unwrap();
+        c1.write_all(format!("CONNECT 127.0.0.1:{eport} HTTP/1.1\r\nHost: 127.0.0.1:{eport}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = c1.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"));
+
+        handle.revoke_active_sessions();
+
+        let mut buf = [0u8; 16];
+        let revoked = tokio::time::timeout(std::time::Duration::from_secs(1), c1.read(&mut buf))
+            .await
+            .expect("inflight tunnel must terminate on route revocation");
+        assert!(matches!(revoked, Ok(0) | Err(_)), "expected EOF/reset, got {revoked:?}");
+
+        // Listener remains open for a fresh connection under the updated route generation.
+        let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", rport)).await.unwrap();
+        c2.write_all(format!("CONNECT 127.0.0.1:{eport} HTTP/1.1\r\nHost: 127.0.0.1:{eport}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let n2 = c2.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n2]).starts_with("HTTP/1.1 200"));
+
+        handle.shutdown();
     }
 }

@@ -34,11 +34,12 @@ pub fn crx_url(id: &str) -> String {
 }
 
 /// Download the package for `id`, through `proxy_url` when there is one.
-pub async fn fetch(id: &str, proxy_url: Option<&str>) -> Result<Vec<u8>> {
+pub async fn fetch(id: &str, upstream: Option<crate::relay::Upstream>) -> Result<Vec<u8>> {
     if !fury_shared::extensions::is_id(id) {
         bail!("{id:?} is not an extension id");
     }
     let mut b = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(300))
         .user_agent(format!(
             "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
@@ -52,8 +53,8 @@ pub async fn fetch(id: &str, proxy_url: Option<&str>) -> Result<Vec<u8>> {
     // resolved names on this machine for socks5://, which the relay does not.
     // Held until the download is done: the relay stops when this goes.
     let mut _relay = None;
-    if let Some(p) = proxy_url {
-        let (addr, guard) = crate::relay::loopback(crate::parse_upstream(p)?).await?;
+    if let Some(proxy) = &upstream {
+        let (addr, guard) = crate::relay::loopback(proxy.clone()).await?;
         _relay = Some(guard);
         b = b.proxy(reqwest::Proxy::all(&addr).context("the profile's proxy address")?);
     }
@@ -63,8 +64,8 @@ pub async fn fetch(id: &str, proxy_url: Option<&str>) -> Result<Vec<u8>> {
         Err(e) => {
             // The relay answers a failed upstream with a bare 502, which reads
             // as Google's fault. Ask again for the cause in the relay's words.
-            if let Some(p) = proxy_url {
-                if let Some(why) = crate::relay::explain(crate::parse_upstream(p)?, &url).await {
+            if let Some(proxy) = upstream {
+                if let Some(why) = crate::relay::explain(proxy, &url).await {
                     bail!("the profile's proxy: {why}");
                 }
             }
@@ -125,7 +126,8 @@ mod tests {
         });
 
         let id = "a".repeat(32);
-        let err = super::fetch(&id, Some(&format!("http://user:p#a/b?c@127.0.0.1:{port}"))).await.unwrap_err();
+        let upstream = crate::parse_upstream(&format!("http://user:p#a/b?c@127.0.0.1:{port}")).unwrap();
+        let err = super::fetch(&id, Some(upstream)).await.unwrap_err();
         let head = seen.await.unwrap();
         let line = head
             .lines()

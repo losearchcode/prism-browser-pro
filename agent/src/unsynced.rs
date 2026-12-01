@@ -111,6 +111,11 @@ pub fn record_held(profile_id: &str, version: i32) {
     }
 }
 
+/// Remove the held server-version marker (used after `wipe_on_exit`).
+pub fn clear_held(profile_id: &str) {
+    let _ = std::fs::remove_file(held_path(profile_id));
+}
+
 /// What a launch does with the server's bundle.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pull {

@@ -33,7 +33,7 @@ use crate::crypto;
 use crate::settings::{self, Settings};
 
 pub struct AppState {
-    pub http: RwLock<reqwest::Client>,
+    pub http: RwLock<Option<reqwest::Client>>,
     pub settings: Mutex<Settings>,
     pub config_dir: PathBuf,
     pub session: Session,
@@ -131,11 +131,38 @@ enum Body {
 }
 
 impl AppState {
-    pub fn http(&self) -> reqwest::Client {
-        self.http.read().unwrap().clone()
+    pub async fn http(&self) -> R<reqwest::Client> {
+        let configured = self.http.read().unwrap().clone();
+        if let Some(client) = configured {
+            return Ok(client);
+        }
+
+        #[derive(Deserialize)]
+        struct BuiltinProxy {
+            url: String,
+            compat_mode: bool,
+        }
+
+        let endpoint: BuiltinProxy = crate::agent::call("settings.clientNetworkProxy", serde_json::json!({})).await?;
+        let proxy = reqwest::Proxy::all(endpoint.url).map_err(|_| ApiErr::local("内置代理端点无效"))?;
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("fury-desktop/", env!("CARGO_PKG_VERSION")));
+        if endpoint.compat_mode {
+            builder = builder.http1_only();
+        }
+        builder.build().map_err(|_| ApiErr::local("无法创建内置代理客户端"))
     }
 
-    pub fn build_desktop_http(cfg: Option<&serde_json::Value>) -> reqwest::Client {
+    // None defers construction to the Agent so an unavailable sing-box endpoint fails closed.
+    pub fn build_desktop_http(cfg: Option<&serde_json::Value>) -> Option<reqwest::Client> {
+        if cfg.and_then(|value| value.get("network_mode")).and_then(|value| value.as_str())
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("builtin"))
+        {
+            return None;
+        }
         let fallback = || {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -149,7 +176,7 @@ impl AppState {
             .user_agent(concat!("fury-desktop/", env!("CARGO_PKG_VERSION")));
 
         let Some(cfg) = cfg else {
-            return builder.build().unwrap_or_else(|_| fallback());
+            return Some(builder.build().unwrap_or_else(|_| fallback()));
         };
 
         if cfg.get("compat_mode").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -226,7 +253,7 @@ impl AppState {
             _ => {}
         }
 
-        builder.build().unwrap_or_else(|_| fallback())
+        Some(builder.build().unwrap_or_else(|_| fallback()))
     }
 
     pub fn reload_http(&self, cfg: &serde_json::Value) {
@@ -256,8 +283,8 @@ impl AppState {
         let (Ok(base), Some(token)) = (self.server_url(), self.session.token()) else {
             return false;
         };
-        let res = self
-            .http()
+        let Ok(client) = self.http().await else { return false };
+        let res = client
             .get(format!("{base}/v1/me"))
             .bearer_auth(token)
             .timeout(std::time::Duration::from_secs(5))
@@ -322,7 +349,7 @@ impl AppState {
             None
         };
 
-        let mut req = self.http().request(method, format!("{base}{path}"));
+        let mut req = self.http().await?.request(method, format!("{base}{path}"));
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
@@ -434,6 +461,8 @@ pub struct Shell {
     pub core_ready: bool,
     /// The agent's own sentence about why not, when it has one.
     pub core_problem: Option<String>,
+    /// A discovered kernel requires migration or repair before it can launch.
+    pub core_integrity_status: Option<String>,
     /// A core is installed but it is a different Chrome from the one this
     /// version claims to be: `{ have, need }`. core_ready is false with it.
     pub core_outdated: Option<serde_json::Value>,
@@ -528,6 +557,7 @@ pub async fn shell_state(state: State<'_, AppState>) -> Result<Shell, ApiErr> {
     // A missing core is a five-minute fix and a confusing failure, and the
     // order those happen in is the whole difference.
     let mut core_download = None;
+    let mut core_integrity_status = None;
     let mut core_outdated = None;
     let mut core_stale = None;
     let (core_ready, core_problem) = if agent_ready {
@@ -538,6 +568,7 @@ pub async fn shell_state(state: State<'_, AppState>) -> Result<Shell, ApiErr> {
                     // from it, and a struct here would be a third place that has
                     // to learn about every new field.
                     core_download = v.get("core_download").cloned();
+                    core_integrity_status = v["core_integrity_status"].as_str().map(str::to_owned);
                     core_outdated = v.get("core_outdated").filter(|o| !o.is_null()).cloned();
                     core_stale = v.get("core_stale").filter(|o| !o.is_null()).cloned();
                     v.get("core").map(|c| !c.is_null()).unwrap_or(false)
@@ -586,6 +617,7 @@ pub async fn shell_state(state: State<'_, AppState>) -> Result<Shell, ApiErr> {
         core_download,
         core_ready,
         core_problem,
+        core_integrity_status,
         core_outdated,
         core_stale,
         version: crate::update::current_version(),
@@ -630,7 +662,7 @@ pub async fn set_server(state: State<'_, AppState>, url: String) -> R<Shell> {
     // save an address that fails much later, during sign-in, where it reads as a
     // wrong password.
     let probe = state
-        .http()
+        .http().await?
         .get(format!("{normalised}/v1/me"))
         .send()
         .await
@@ -1144,7 +1176,7 @@ pub async fn invitation(state: State<'_, AppState>, url: String, code: String) -
     let base = settings::normalise_server_url(&url).map_err(ApiErr::local)?;
     let sanitised: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let resp = state
-        .http()
+        .http().await?
         .get(format!("{base}/v1/auth/enroll/{sanitised}"))
         .send()
         .await
@@ -1168,7 +1200,7 @@ pub async fn invitation_email(state: State<'_, AppState>, url: String, code: Str
     let base = settings::normalise_server_url(&url).map_err(ApiErr::local)?;
     let sanitised: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let resp = state
-        .http()
+        .http().await?
         .post(format!("{base}/v1/auth/enroll/{sanitised}/email"))
         .json(&serde_json::json!({ "lang": lang }))
         .send()
@@ -1188,7 +1220,7 @@ pub async fn invitation_email_verify(
     let base = settings::normalise_server_url(&url).map_err(ApiErr::local)?;
     let sanitised: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let resp = state
-        .http()
+        .http().await?
         .post(format!("{base}/v1/auth/enroll/{sanitised}/email/verify"))
         .json(&serde_json::json!({ "email_code": email_code }))
         .send()
@@ -1229,7 +1261,7 @@ async fn unauthenticated_answer(resp: reqwest::Response) -> R<serde_json::Value>
 pub async fn server_info(state: State<'_, AppState>, url: String) -> R<serde_json::Value> {
     let base = settings::normalise_server_url(&url).map_err(ApiErr::local)?;
     let resp = state
-        .http()
+        .http().await?
         .get(format!("{base}/v1/server"))
         .send()
         .await
@@ -1249,7 +1281,7 @@ pub async fn server_info(state: State<'_, AppState>, url: String) -> R<serde_jso
 pub async fn server_allows_signup(state: State<'_, AppState>, url: String) -> R<bool> {
     let base = settings::normalise_server_url(&url).map_err(ApiErr::local)?;
     let resp = state
-        .http()
+        .http().await?
         .get(format!("{base}/v1/server"))
         .send()
         .await
@@ -1284,7 +1316,7 @@ pub async fn signup(
     })?;
 
     let resp = state
-        .http()
+        .http().await?
         .post(format!("{base}/v1/auth/signup"))
         .json(&serde_json::json!({
             "email": email,
@@ -1371,7 +1403,7 @@ pub async fn enrol(
     }
 
     let resp = state
-        .http()
+        .http().await?
         .post(format!("{base}/v1/auth/enroll"))
         .json(&serde_json::json!({
             "code": code,
@@ -1928,7 +1960,7 @@ pub struct LockHeld {
 struct LockGrant {
     lock_token: String,
     expires_at: String,
-    restrictions: serde_json::Value,
+    restrictions: fury_shared::rbac::LaunchRestrictions,
     spec: fury_shared::api::LaunchSpec,
 }
 
@@ -2013,10 +2045,8 @@ async fn take_and_launch(
     // arrived at from the wrong direction — a colleague waiting ninety seconds
     // for a browser that does not exist.
     //
-    // The agent is handed none of the team's restrictions, so a profile the
-    // team closed to automation is refused here, before a browser starts that
-    // warming could not drive.
-    let denied = cdp && grant.restrictions.get("deny_cdp").and_then(|v| v.as_bool()) == Some(true);
+    // Forward `grant.restrictions` so the agent enforces them for both Chromium and Camoufox.
+    let denied = cdp && grant.restrictions.deny_cdp;
     let launched = if denied {
         Err(ApiErr::coded(
             "err.cdpDenied",
@@ -2150,6 +2180,7 @@ async fn launch_from_spec(state: &AppState, grant: &LockGrant, cdp: bool) -> R<s
             "profile": profile,
             "server": { "url": server, "token": token },
             "lock_token": grant.lock_token,
+            "restrictions": grant.restrictions,
             "profile_key": hex(&profile_key),
             "cookie_key": hex(&cookie_key),
             "key_generation": spec.key_generation,
@@ -3786,7 +3817,26 @@ fn naming(pattern: &str, fallback: Option<&str>) -> String {
 /// a team profile still pulls its bundle, takes its lock and pushes what
 /// changed.
 #[tauri::command]
-pub async fn export_cookies(id: String) -> R<serde_json::Value> {
+pub async fn export_cookies(
+    state: State<'_, AppState>,
+    id: String,
+    origin: Option<String>,
+) -> R<serde_json::Value> {
+    if !local_for(&state, origin.as_deref()) {
+        let remote: Vec<ProfileSummary> = state
+            .call(reqwest::Method::GET, "/v1/profiles", Body::None, true)
+            .await?;
+        let allowed = remote
+            .into_iter()
+            .find(|p| p.id.to_string() == id)
+            .is_some_and(|p| p.permissions.contains(&fury_shared::rbac::Perm::ExportCookies));
+        if !allowed {
+            return Err(ApiErr::coded(
+                "err.exportDenied",
+                "当前团队授权不允许导出该环境的 Cookie 或数据。",
+            ));
+        }
+    }
     Ok(crate::agent::call("profile.cookies.export", serde_json::json!({ "id": id })).await?)
 }
 
@@ -5050,6 +5100,12 @@ pub async fn client_network_get() -> R<serde_json::Value> {
 
 #[tauri::command]
 pub async fn client_network_set(state: State<'_, AppState>, settings: serde_json::Value) -> R<serde_json::Value> {
+    if settings.get("network_mode").and_then(|v| v.as_str()) == Some("builtin") {
+        let current: serde_json::Value = crate::agent::call("settings.clientNetworkGet", serde_json::json!({})).await?;
+        if current.get("builtin_node_id").is_none() {
+            return Err(ApiErr::local("请更新并重启 Fury Agent 后使用内置代理"));
+        }
+    }
     let saved: serde_json::Value = crate::agent::call("settings.clientNetworkSet", settings).await?;
     state.reload_http(&saved);
     Ok(saved)
@@ -5076,6 +5132,11 @@ pub async fn client_network_check_proxy(settings: Option<serde_json::Value>) -> 
         settings.unwrap_or_else(|| serde_json::json!({})),
     )
     .await?)
+}
+
+#[tauri::command]
+pub async fn system_isolation_status() -> R<serde_json::Value> {
+    Ok(crate::agent::call("settings.systemIsolationStatus", serde_json::json!({})).await?)
 }
 
 #[tauri::command]
@@ -5152,7 +5213,21 @@ pub async fn subscription_import_uris(raw_content: String) -> R<serde_json::Valu
 }
 
 #[tauri::command]
-pub async fn subscription_probe_nodes(node_ids: Vec<String>) -> R<serde_json::Value> {
+pub async fn subscription_probe_nodes(mut node_ids: Vec<String>) -> R<serde_json::Value> {
+    // An empty selection means all nodes. Send their IDs so the IPC deadline
+    // also accounts for the number of gateway batches in this case.
+    if node_ids.is_empty() {
+        #[derive(serde::Deserialize)]
+        struct Target {
+            id: String,
+        }
+        let nodes: Vec<Target> =
+            crate::agent::call("subscriptions.nodes", serde_json::json!({})).await?;
+        node_ids = nodes.into_iter().map(|node| node.id).collect();
+        if node_ids.is_empty() {
+            return Ok(serde_json::json!({ "results": [] }));
+        }
+    }
     Ok(crate::agent::call(
         "subscriptions.probeNodes",
         serde_json::json!({ "node_ids": node_ids }),

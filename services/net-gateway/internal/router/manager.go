@@ -12,6 +12,13 @@ import (
 	"mz-browser-pro/net-gateway/internal/model"
 )
 
+var (
+	// ErrProfileNotBound indicates no active binding exists for the profile.
+	ErrProfileNotBound = errors.New("profile is not bound")
+	// ErrStaleOperation indicates the profile state changed while a probe was in flight.
+	ErrStaleOperation = errors.New("profile state changed concurrently")
+)
+
 // ProfileInstance represents an active per-profile sing-box isolation context.
 type ProfileInstance struct {
 	ProfileID    string
@@ -26,6 +33,7 @@ type ProfileInstance struct {
 	UDPSupported bool
 	BoundAt      time.Time
 
+	gen    uint64
 	box    *box.Box
 	cancel context.CancelFunc
 }
@@ -119,6 +127,7 @@ func (m *Manager) Bind(req model.BindRequest, exitProfile *model.ExitProfile, ud
 		ExitProfile:  exitProfile,
 		UDPSupported: udpSupported,
 		BoundAt:      time.Now().UTC(),
+		gen:          1,
 		box:          instance,
 		cancel:       cancel,
 	}
@@ -141,18 +150,9 @@ func (m *Manager) Bind(req model.BindRequest, exitProfile *model.ExitProfile, ud
 	}, nil
 }
 
-// HotSwitch replaces a single bound profile's outbound while preserving its local
-// listen port and credentials so sibling profiles experience zero interruption.
-func (m *Manager) HotSwitch(profileID string, sw model.SwitchRequest, exitProfile *model.ExitProfile, udpSupported bool) (model.BindResponse, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, ok := m.profiles[profileID]
-	if !ok {
-		return model.BindResponse{}, fmt.Errorf("profile %q is not bound", profileID)
-	}
-
-	nextReq := rec.Request
+// MergeSwitchRequest constructs the effective BindRequest that would result from applying sw to cur.
+func MergeSwitchRequest(cur model.BindRequest, sw model.SwitchRequest) model.BindRequest {
+	nextReq := cur
 	if sw.Mode != "" {
 		nextReq.Mode = sw.Mode
 	}
@@ -162,7 +162,9 @@ func (m *Manager) HotSwitch(profileID string, sw model.SwitchRequest, exitProfil
 		nextReq.RoutingPolicy = sw.RoutingPolicy
 	}
 	if sw.BypassDomains != nil {
-		nextReq.BypassDomains = sw.BypassDomains
+		nextReq.BypassDomains = append([]string(nil), sw.BypassDomains...)
+	} else if cur.BypassDomains != nil {
+		nextReq.BypassDomains = append([]string(nil), cur.BypassDomains...)
 	}
 	if sw.ExpectedIP != "" {
 		nextReq.ExpectedIP = sw.ExpectedIP
@@ -170,6 +172,33 @@ func (m *Manager) HotSwitch(profileID string, sw model.SwitchRequest, exitProfil
 	if sw.ExpectedCountry != "" {
 		nextReq.ExpectedCountry = sw.ExpectedCountry
 	}
+	return nextReq
+}
+
+// HotSwitch replaces a single bound profile's outbound while preserving its local
+// listen port and credentials so sibling profiles experience zero interruption.
+func (m *Manager) HotSwitch(profileID string, sw model.SwitchRequest, exitProfile *model.ExitProfile, udpSupported bool) (model.BindResponse, error) {
+	return m.hotSwitchInternal(profileID, nil, sw, exitProfile, udpSupported)
+}
+
+// HotSwitchIfGen atomically applies sw only if the profile's generation matches expectedGen.
+func (m *Manager) HotSwitchIfGen(profileID string, expectedGen uint64, sw model.SwitchRequest, exitProfile *model.ExitProfile, udpSupported bool) (model.BindResponse, error) {
+	return m.hotSwitchInternal(profileID, &expectedGen, sw, exitProfile, udpSupported)
+}
+
+func (m *Manager) hotSwitchInternal(profileID string, expectedGen *uint64, sw model.SwitchRequest, exitProfile *model.ExitProfile, udpSupported bool) (model.BindResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, ok := m.profiles[profileID]
+	if !ok {
+		return model.BindResponse{}, fmt.Errorf("%w: %q", ErrProfileNotBound, profileID)
+	}
+	if expectedGen != nil && rec.gen != *expectedGen {
+		return model.BindResponse{}, fmt.Errorf("%w: generation %d != %d", ErrStaleOperation, rec.gen, *expectedGen)
+	}
+
+	nextReq := MergeSwitchRequest(rec.Request, sw)
 
 	raw, err := BuildBoxConfigJSON(rec.ListenPort, rec.Username, rec.Password, nextReq)
 	if err != nil {
@@ -180,11 +209,13 @@ func (m *Manager) HotSwitch(profileID string, sw model.SwitchRequest, exitProfil
 	rec.stopBox()
 	instance, cancel, err := StartBoxFromConfig(raw)
 	if err != nil {
+		rec.gen++
 		rec.CircuitState = "open"
 		rec.TripReason = fmt.Sprintf("hot switch failed: %v", err)
 		return model.BindResponse{}, err
 	}
 
+	rec.gen++
 	rec.Request = nextReq
 	rec.box = instance
 	rec.cancel = cancel
@@ -217,8 +248,9 @@ func (m *Manager) TripCircuit(profileID, reason string) error {
 
 	rec, ok := m.profiles[profileID]
 	if !ok {
-		return fmt.Errorf("profile %q is not bound", profileID)
+		return fmt.Errorf("%w: %q", ErrProfileNotBound, profileID)
 	}
+	rec.gen++
 	rec.stopBox()
 	rec.CircuitState = "open"
 	rec.TripReason = reason
@@ -227,12 +259,24 @@ func (m *Manager) TripCircuit(profileID, reason string) error {
 
 // ResetCircuit restores a tripped profile's sing-box listener on the same port and credentials.
 func (m *Manager) ResetCircuit(profileID string) (model.BindResponse, error) {
+	return m.resetCircuitInternal(profileID, nil, nil, nil)
+}
+
+// ResetCircuitIfGen restores a tripped profile's listener only if generation matches expectedGen.
+func (m *Manager) ResetCircuitIfGen(profileID string, expectedGen uint64, exitProfile *model.ExitProfile, udpSupported bool) (model.BindResponse, error) {
+	return m.resetCircuitInternal(profileID, &expectedGen, exitProfile, &udpSupported)
+}
+
+func (m *Manager) resetCircuitInternal(profileID string, expectedGen *uint64, exitProfile *model.ExitProfile, udpSupported *bool) (model.BindResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	rec, ok := m.profiles[profileID]
 	if !ok {
-		return model.BindResponse{}, fmt.Errorf("profile %q is not bound", profileID)
+		return model.BindResponse{}, fmt.Errorf("%w: %q", ErrProfileNotBound, profileID)
+	}
+	if expectedGen != nil && rec.gen != *expectedGen {
+		return model.BindResponse{}, fmt.Errorf("%w: generation %d != %d", ErrStaleOperation, rec.gen, *expectedGen)
 	}
 	raw, err := BuildBoxConfigJSON(rec.ListenPort, rec.Username, rec.Password, rec.Request)
 	if err != nil {
@@ -241,14 +285,22 @@ func (m *Manager) ResetCircuit(profileID string) (model.BindResponse, error) {
 	rec.stopBox()
 	instance, cancel, err := StartBoxFromConfig(raw)
 	if err != nil {
+		rec.gen++
 		rec.CircuitState = "open"
 		rec.TripReason = fmt.Sprintf("reset failed: %v", err)
 		return model.BindResponse{}, err
 	}
+	rec.gen++
 	rec.box = instance
 	rec.cancel = cancel
 	rec.CircuitState = "closed"
 	rec.TripReason = ""
+	if exitProfile != nil {
+		rec.ExitProfile = exitProfile
+	}
+	if udpSupported != nil {
+		rec.UDPSupported = *udpSupported
+	}
 
 	return model.BindResponse{
 		ProfileID:    rec.ProfileID,
@@ -273,6 +325,7 @@ func (m *Manager) Unbind(profileID string) bool {
 	if !ok {
 		return false
 	}
+	rec.gen++
 	rec.stopBox()
 	delete(m.profiles, profileID)
 	return true
@@ -280,14 +333,20 @@ func (m *Manager) Unbind(profileID string) bool {
 
 // Get returns a snapshot of a bound profile's configuration & state.
 func (m *Manager) Get(profileID string) (model.ProfileSummary, string, string, model.BindRequest, bool) {
+	summary, user, pass, req, _, ok := m.GetWithGen(profileID)
+	return summary, user, pass, req, ok
+}
+
+// GetWithGen returns a snapshot of a bound profile's configuration, state, and mutation generation.
+func (m *Manager) GetWithGen(profileID string) (model.ProfileSummary, string, string, model.BindRequest, uint64, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	rec, ok := m.profiles[profileID]
 	if !ok {
-		return model.ProfileSummary{}, "", "", model.BindRequest{}, false
+		return model.ProfileSummary{}, "", "", model.BindRequest{}, 0, false
 	}
-	return rec.summary(), rec.Username, rec.Password, rec.Request, true
+	return rec.summary(), rec.Username, rec.Password, rec.Request, rec.gen, true
 }
 
 // List returns summaries of all currently bound profiles.

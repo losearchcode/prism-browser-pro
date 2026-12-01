@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fury_shared::api::{GATEWAY_REQUEST_TIMEOUT, SUBSCRIPTION_PROBE_BATCH_SIZE};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -150,12 +151,20 @@ use fury_platform::dirs::{data_dir, short_tag};
 /// "in use here" with no browser. A tester's colleague met exactly that on his
 /// first team launch, 27.09.2026. The wait now outlasts the agent's own bounds,
 /// so an answer, or the agent's own error, always arrives.
-fn answer_within(method: &str) -> Duration {
+fn answer_within(method: &str, params: &Value) -> Duration {
     match method {
         "profile.launch" => Duration::from_secs(360),
         "profile.stop" => Duration::from_secs(360),
+        "subscriptions.probeNodes" => {
+            let node_count = params["node_ids"].as_array().map_or(0, Vec::len);
+            let batches = u32::try_from(node_count.div_ceil(SUBSCRIPTION_PROBE_BATCH_SIZE))
+                .unwrap_or(u32::MAX);
+            // The agent completes each gateway batch before sending its reply.
+            // Allow time for gateway startup and the final database update too.
+            (GATEWAY_REQUEST_TIMEOUT * batches + Duration::from_secs(30))
+                .max(Duration::from_secs(120))
+        }
         "subscriptions.sync"
-        | "subscriptions.probeNodes"
         | "kernels.importLocal"
         | "profiles.gatewayHotSwitch" => Duration::from_secs(120),
         "gateway.probeBinding"
@@ -189,7 +198,7 @@ pub async fn call<T: DeserializeOwned>(method: &str, params: Value) -> Result<T,
     // A bounded wait: a wedged agent must surface as an error the operator can
     // act on, not as a window that never finishes loading.
     tokio::time::timeout(
-        answer_within(method),
+        answer_within(method, &params),
         BufReader::new(read).read_line(&mut line),
     )
     .await
@@ -299,10 +308,11 @@ async fn retire_other_version() -> bool {
     CHECKED.store(true, Ordering::SeqCst);
     let theirs = status["version"].as_str().unwrap_or("");
     let open = status["running"].as_array().map_or(0, Vec::len);
-    if theirs == env!("CARGO_PKG_VERSION") || open > 0 {
+    let ours = crate::update::current_version();
+    if theirs == ours || open > 0 {
         return false;
     }
-    eprintln!("agent {theirs} answered a {} shell; asking it to go", env!("CARGO_PKG_VERSION"));
+    eprintln!("agent {theirs} answered a {ours} shell; asking it to go");
     if call::<Value>("agent.shutdown", serde_json::json!({})).await.is_err() {
         return false;
     }
@@ -332,6 +342,12 @@ pub(crate) fn agent_binary() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_probe_waits_for_every_gateway_batch() {
+        let params = serde_json::json!({ "node_ids": vec!["node"; 126] });
+        assert!(answer_within("subscriptions.probeNodes", &params) > GATEWAY_REQUEST_TIMEOUT * 6);
+    }
 
     #[test]
     fn the_address_is_the_one_the_agent_uses() {
