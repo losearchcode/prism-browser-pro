@@ -248,7 +248,7 @@ export function ProfileDialog({
   const [proxyMode, setProxyMode] = useState<"configure" | "saved" | "gateway" | "none">(
     editing?.proxy ? "saved" : editing?.allow_no_proxy ? "none" : "configure",
   );
-  const [kernels, setKernels] = useState<KernelInfo[]>([]);
+  const [kernels, setKernels] = useState<KernelInfo[]>(() => api.cachedKernels() ?? []);
   const [kernelId, setKernelId] = useState(editing?.kernel_id ?? "");
   const [subNodes, setSubNodes] = useState<SubscriptionNodeRow[]>([]);
   const [gwMode, setGwMode] = useState<"direct_node" | "chain">("direct_node");

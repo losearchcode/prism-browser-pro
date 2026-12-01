@@ -341,12 +341,49 @@ fn is_tracked_component(rel_norm: &str, entry_rel_norm: &str) -> bool {
     )
 }
 
-fn collect_tracked_files_inner(
+#[derive(Clone)]
+struct CachedKernelVerification {
+    manifest_sha256: String,
+    manifest_stat: (u64, u128),
+    files_stat: BTreeMap<String, (u64, u128)>,
+    result: KernelVerification,
+}
+
+static VERIFICATION_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(String, PathBuf), CachedKernelVerification>>,
+> = std::sync::OnceLock::new();
+
+fn verification_cache(
+) -> &'static std::sync::Mutex<HashMap<(String, PathBuf), CachedKernelVerification>> {
+    VERIFICATION_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_verification_cache(kernel_id: &str) {
+    if let Ok(mut guard) = verification_cache().lock() {
+        guard.retain(|(id, _), _| id != kernel_id);
+    }
+}
+
+fn file_stat_stamp(meta: &std::fs::Metadata) -> (u64, u128) {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime_ns)
+}
+
+fn walk_tracked_tree_inner<T, F>(
     root: &Path,
     cur: &Path,
     entry_rel_norm: &str,
-    out: &mut BTreeMap<String, String>,
-) -> Result<()> {
+    out: &mut BTreeMap<String, T>,
+    extract: &F,
+) -> Result<()>
+where
+    F: Fn(&Path, &std::fs::Metadata) -> Result<T>,
+{
     let mut children: Vec<PathBuf> = std::fs::read_dir(cur)
         .with_context(|| format!("读取内核目录失败: {}", cur.display()))?
         .filter_map(|e| e.ok().map(|entry| entry.path()))
@@ -360,30 +397,64 @@ fn collect_tracked_files_inner(
             bail!("检测到内核目录中存在符号链接或重解析点: {}", path.display());
         }
         if meta.is_dir() {
-            collect_tracked_files_inner(root, &path, entry_rel_norm, out)?;
+            walk_tracked_tree_inner(root, &path, entry_rel_norm, out, extract)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .with_context(|| format!("路径脱离内核根目录: {}", path.display()))?;
             let rel_norm = normalize_rel_path(rel)?;
             if is_tracked_component(&rel_norm, entry_rel_norm) {
-                let hash = sha256_file(&path)?;
-                out.insert(rel_norm, hash);
+                let val = extract(&path, &meta)?;
+                out.insert(rel_norm, val);
             }
         }
     }
     Ok(())
 }
 
-fn collect_tracked_files(root: &Path, entry_rel_norm: &str) -> Result<BTreeMap<String, String>> {
+fn walk_tracked_tree<T, F>(
+    root: &Path,
+    entry_rel_norm: &str,
+    extract: F,
+) -> Result<BTreeMap<String, T>>
+where
+    F: Fn(&Path, &std::fs::Metadata) -> Result<T>,
+{
     let meta = std::fs::symlink_metadata(root)
         .with_context(|| format!("读取内核根目录属性失败: {}", root.display()))?;
     if crate::paths::is_reparse_or_symlink(&meta) || !meta.is_dir() {
         bail!("内核根目录非法或为重解析点: {}", root.display());
     }
     let mut out = BTreeMap::new();
-    collect_tracked_files_inner(root, root, entry_rel_norm, &mut out)?;
+    walk_tracked_tree_inner(root, root, entry_rel_norm, &mut out, &extract)?;
     Ok(out)
+}
+
+fn collect_tracked_files(root: &Path, entry_rel_norm: &str) -> Result<BTreeMap<String, String>> {
+    walk_tracked_tree(root, entry_rel_norm, |path, _| sha256_file(path))
+}
+
+fn collect_tracked_files_with_stats(
+    root: &Path,
+    entry_rel_norm: &str,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, (u64, u128)>)> {
+    let entries = walk_tracked_tree(root, entry_rel_norm, |path, meta| {
+        Ok((sha256_file(path)?, file_stat_stamp(meta)))
+    })?;
+    let mut hashes = BTreeMap::new();
+    let mut stats = BTreeMap::new();
+    for (rel, (hash, stat)) in entries {
+        hashes.insert(rel.clone(), hash);
+        stats.insert(rel, stat);
+    }
+    Ok((hashes, stats))
+}
+
+fn collect_tracked_metadata(
+    root: &Path,
+    entry_rel_norm: &str,
+) -> Result<BTreeMap<String, (u64, u128)>> {
+    walk_tracked_tree(root, entry_rel_norm, |_, meta| Ok(file_stat_stamp(meta)))
 }
 
 fn compute_manifest_digest(m: &KernelIntegrityManifest) -> String {
@@ -477,9 +548,25 @@ fn repair_hint_for(item: &KernelCatalogItem) -> String {
 }
 
 pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerification {
+    verify_kernel_dir_inner(dir, item, false)
+}
+
+fn verify_kernel_dir_inner(
+    dir: &Path,
+    item: &KernelCatalogItem,
+    use_cache: bool,
+) -> KernelVerification {
+    let cache_key = (item.id.clone(), dir.to_path_buf());
+    let drop_cache = || {
+        if let Ok(mut guard) = verification_cache().lock() {
+            guard.remove(&cache_key);
+        }
+    };
+
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::NotInstalled,
                 binary_path: None,
@@ -488,6 +575,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
             };
         }
         Err(e) => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -497,6 +585,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         }
     };
     if crate::paths::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -509,6 +598,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
     let manifest_meta = match std::fs::symlink_metadata(&manifest_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            drop_cache();
             if find_binary_in_dir(dir, item.engine).is_some() {
                 return KernelVerification {
                     status: KernelIntegrityStatus::MigrationRequired,
@@ -528,6 +618,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
             };
         }
         Err(e) => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -537,6 +628,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         }
     };
     if crate::paths::is_reparse_or_symlink(&manifest_meta) || !manifest_meta.is_file() {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -544,6 +636,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
             repair_hint: Some(repair_hint_for(item)),
         };
     }
+    let manifest_stat = file_stat_stamp(&manifest_meta);
 
     let manifest: KernelIntegrityManifest = match std::fs::read(&manifest_path)
         .ok()
@@ -551,6 +644,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
     {
         Some(m) => m,
         None => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -565,6 +659,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         || item.expected_sha256.is_empty()
         || !manifest.archive_sha256.eq_ignore_ascii_case(&item.expected_sha256)
     {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -578,6 +673,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
 
     let expected_digest = compute_manifest_digest(&manifest);
     if !manifest.manifest_sha256.eq_ignore_ascii_case(&expected_digest) {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -589,6 +685,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
     let entry_rel = match validate_kernel_rel_path(Path::new(&manifest.entry_rel_path)) {
         Ok(p) => p,
         Err(e) => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -598,6 +695,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         }
     };
     let Some(entry_name) = entry_rel.file_name().and_then(|n| n.to_str()) else {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -606,6 +704,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         };
     };
     if !is_valid_entry_name(entry_name, item.engine) {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -614,6 +713,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         };
     }
     if !manifest.files.contains_key(&manifest.entry_rel_path) {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -622,9 +722,40 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         };
     }
 
-    let actual_files = match collect_tracked_files(dir, &manifest.entry_rel_path) {
+    if use_cache {
+        let files_stat = match collect_tracked_metadata(dir, &manifest.entry_rel_path) {
+            Ok(stats) => stats,
+            Err(e) => {
+                drop_cache();
+                return KernelVerification {
+                    status: KernelIntegrityStatus::Corrupted,
+                    binary_path: None,
+                    message: Some(format!("扫描内核 `{}` 完整性时发现异常: {e}", item.name)),
+                    repair_hint: Some(repair_hint_for(item)),
+                };
+            }
+        };
+        if let Ok(guard) = verification_cache().lock() {
+            if let Some(cached) = guard.get(&cache_key) {
+                if cached.manifest_sha256 == manifest.manifest_sha256
+                    && cached.manifest_stat == manifest_stat
+                    && cached.files_stat == files_stat
+                    && cached
+                        .result
+                        .binary_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file())
+                {
+                    return cached.result.clone();
+                }
+            }
+        }
+    }
+
+    let (actual_files, files_stat) = match collect_tracked_files_with_stats(dir, &manifest.entry_rel_path) {
         Ok(f) => f,
         Err(e) => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -636,6 +767,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
 
     for rel in actual_files.keys() {
         if !manifest.files.contains_key(rel) {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -651,6 +783,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
     for (rel, want_hash) in &manifest.files {
         match actual_files.get(rel) {
             None => {
+                drop_cache();
                 return KernelVerification {
                     status: KernelIntegrityStatus::Corrupted,
                     binary_path: None,
@@ -659,6 +792,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
                 };
             }
             Some(got_hash) if !got_hash.eq_ignore_ascii_case(want_hash) => {
+                drop_cache();
                 return KernelVerification {
                     status: KernelIntegrityStatus::Corrupted,
                     binary_path: None,
@@ -677,6 +811,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
     let entry_meta = match std::fs::symlink_metadata(&entry_path) {
         Ok(m) if !crate::paths::is_reparse_or_symlink(&m) && m.is_file() => m,
         _ => {
+            drop_cache();
             return KernelVerification {
                 status: KernelIntegrityStatus::Corrupted,
                 binary_path: None,
@@ -688,6 +823,7 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
     let _ = entry_meta;
 
     if let Err(e) = verify_xul_in_entry_dir(&entry_path, item) {
+        drop_cache();
         return KernelVerification {
             status: KernelIntegrityStatus::Corrupted,
             binary_path: None,
@@ -696,12 +832,24 @@ pub fn verify_kernel_dir(dir: &Path, item: &KernelCatalogItem) -> KernelVerifica
         };
     }
 
-    KernelVerification {
+    let verified = KernelVerification {
         status: KernelIntegrityStatus::Verified,
         binary_path: Some(entry_path),
         message: None,
         repair_hint: None,
+    };
+    if let Ok(mut guard) = verification_cache().lock() {
+        guard.insert(
+            cache_key,
+            CachedKernelVerification {
+                manifest_sha256: manifest.manifest_sha256,
+                manifest_stat,
+                files_stat,
+                result: verified.clone(),
+            },
+        );
     }
+    verified
 }
 
 fn default_fallback_dirs(item: &KernelCatalogItem) -> Vec<PathBuf> {
@@ -727,23 +875,34 @@ pub fn inspect_item_installation(
     custom_dir: &Path,
     fallback_dirs: &[PathBuf],
 ) -> KernelVerification {
+    inspect_item_installation_inner(item, custom_dir, fallback_dirs, false)
+}
+
+fn inspect_item_installation_inner(
+    item: &KernelCatalogItem,
+    custom_dir: &Path,
+    fallback_dirs: &[PathBuf],
+    use_cache: bool,
+) -> KernelVerification {
     // Recover from an interrupted atomic swap where old install sits in `.previous` and `custom_dir` is absent.
     if !custom_dir.exists() {
         let backup = custom_dir.with_extension("previous");
-        if backup.is_dir() && verify_kernel_dir(&backup, item).status == KernelIntegrityStatus::Verified {
+        if backup.is_dir() && verify_kernel_dir_inner(&backup, item, false).status == KernelIntegrityStatus::Verified {
             if let Err(e) = std::fs::rename(&backup, custom_dir) {
                 tracing::warn!(kernel = %item.id, error = %e, "could not restore backup kernel directory");
+            } else {
+                invalidate_verification_cache(&item.id);
             }
         }
     }
 
     if custom_dir.exists() {
-        return verify_kernel_dir(custom_dir, item);
+        return verify_kernel_dir_inner(custom_dir, item, use_cache);
     }
 
     let mut first_problem: Option<KernelVerification> = None;
     for dir in fallback_dirs {
-        let res = verify_kernel_dir(dir, item);
+        let res = verify_kernel_dir_inner(dir, item, use_cache);
         if res.status == KernelIntegrityStatus::Verified {
             return res;
         }
@@ -763,13 +922,25 @@ pub fn inspect_item_installation(
 pub fn inspect_kernel_installation(item: &KernelCatalogItem) -> KernelVerification {
     let custom_dir = kernel_install_dir(&item.id);
     let fallbacks = default_fallback_dirs(item);
-    inspect_item_installation(item, &custom_dir, &fallbacks)
+    inspect_item_installation_inner(item, &custom_dir, &fallbacks, false)
+}
+
+pub fn inspect_kernel_installation_cached(item: &KernelCatalogItem) -> KernelVerification {
+    let custom_dir = kernel_install_dir(&item.id);
+    let fallbacks = default_fallback_dirs(item);
+    inspect_item_installation_inner(item, &custom_dir, &fallbacks, true)
 }
 
 pub fn verify_kernel(kernel_id: &str) -> Result<KernelVerification> {
     let item = find_catalog(kernel_id)
         .ok_or_else(|| anyhow::anyhow!("未知浏览器内核 `{kernel_id}`"))?;
     Ok(inspect_kernel_installation(&item))
+}
+
+pub fn verify_kernel_cached(kernel_id: &str) -> Result<KernelVerification> {
+    let item = find_catalog(kernel_id)
+        .ok_or_else(|| anyhow::anyhow!("未知浏览器内核 `{kernel_id}`"))?;
+    Ok(inspect_kernel_installation_cached(&item))
 }
 
 pub fn find_installed_binary(item: &KernelCatalogItem) -> Option<PathBuf> {
@@ -781,10 +952,22 @@ pub fn find_installed_binary(item: &KernelCatalogItem) -> Option<PathBuf> {
 
 pub fn list_with_status(profile_counts: &HashMap<String, i64>) -> Vec<KernelInfo> {
     let storage = crate::paths::kernels_dir().to_string_lossy().to_string();
-    catalogue()
+    let items = catalogue();
+    let verifications: Vec<KernelVerification> = std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .iter()
+            .map(|item| scope.spawn(move || inspect_kernel_installation_cached(item)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(items.iter())
+            .map(|(handle, item)| handle.join().unwrap_or_else(|_| inspect_kernel_installation_cached(item)))
+            .collect()
+    });
+    items
         .into_iter()
-        .map(|item| {
-            let verification = inspect_kernel_installation(&item);
+        .zip(verifications)
+        .map(|(item, verification)| {
             let verified = verification.status == KernelIntegrityStatus::Verified;
             let bin = if verified { verification.binary_path } else { None };
             let count = profile_counts.get(&item.id).copied().unwrap_or(0);
@@ -1142,6 +1325,7 @@ pub fn install_item_from_source(
     }
 
     let _ = std::fs::remove_dir_all(&backup);
+    invalidate_verification_cache(&item.id);
     final_check
         .binary_path
         .ok_or_else(|| anyhow::anyhow!("安装完成后未定位到可执行文件"))
@@ -1155,6 +1339,7 @@ pub fn install_from_source(kernel_id: &str, src: &Path) -> Result<PathBuf> {
 }
 
 pub fn delete_kernel(kernel_id: &str) -> Result<bool> {
+    invalidate_verification_cache(kernel_id);
     let dir = kernel_install_dir(kernel_id);
     if !dir.exists() {
         return Ok(false);
@@ -1482,6 +1667,48 @@ mod tests {
         assert!(!backup.exists());
         assert!(resolved.binary_path.starts_with(&dest));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cached_verification_hits_on_unchanged_dir_and_invalidates_on_tamper() {
+        let root = std::env::temp_dir().join(format!("fury-kernel-cache-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let zip_path = root.join("good.zip");
+        let (zip_sha, xul_sha) = build_camoufox_zip(
+            &zip_path,
+            b"camoufox-exe-bytes",
+            b"xul-dll-bytes",
+            b"mozglue-dll-bytes",
+            b"omni-ja-bytes",
+        );
+        let item = synthetic_gecko_item(&zip_sha, &xul_sha);
+        let dest = root.join("install");
+        install_item_from_source(&item, &zip_path, &dest).unwrap();
+
+        // Cold cached verify computes SHA-256 and populates cache.
+        let v1 = verify_kernel_dir_inner(&dest, &item, true);
+        assert_eq!(v1.status, KernelIntegrityStatus::Verified);
+
+        // Second call with unchanged files hits cache.
+        let v2 = verify_kernel_dir_inner(&dest, &item, true);
+        assert_eq!(v2.status, KernelIntegrityStatus::Verified);
+
+        // Tampering a tracked file invalidates stat snapshot and reports Corrupted immediately.
+        std::fs::write(dest.join("camoufox/mozglue.dll"), b"tampered-different-len").unwrap();
+        let v3 = verify_kernel_dir_inner(&dest, &item, true);
+        assert_eq!(v3.status, KernelIntegrityStatus::Corrupted);
+
+        // Restoring and then dropping an untracked DLL also invalidates cache immediately.
+        install_item_from_source(&item, &zip_path, &dest).unwrap();
+        assert_eq!(verify_kernel_dir_inner(&dest, &item, true).status, KernelIntegrityStatus::Verified);
+        std::fs::write(dest.join("camoufox/version.dll"), b"sideloaded").unwrap();
+        let v4 = verify_kernel_dir_inner(&dest, &item, true);
+        assert_eq!(v4.status, KernelIntegrityStatus::Corrupted);
+
+        invalidate_verification_cache(&item.id);
         std::fs::remove_dir_all(&root).ok();
     }
 }

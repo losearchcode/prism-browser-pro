@@ -817,9 +817,9 @@ impl Agent {
                 let (effective_core, integrity_problem) = match explicit_core {
                     Some(p) => (Some(p), None),
                     None => tokio::task::spawn_blocking(|| {
-                        use crate::kernels::{verify_kernel, KernelIntegrityStatus, DEFAULT_KERNEL_ID};
+                        use crate::kernels::{verify_kernel_cached, KernelIntegrityStatus, DEFAULT_KERNEL_ID};
 
-                        let Ok(verification) = verify_kernel(DEFAULT_KERNEL_ID) else {
+                        let Ok(verification) = verify_kernel_cached(DEFAULT_KERNEL_ID) else {
                             return (None, None);
                         };
                         match verification.status {
@@ -4594,6 +4594,8 @@ impl Agent {
 
         tracing::info!(
             profile = %profile.name,
+            kernel_id = %resolved_kernel.id,
+            engine = ?resolved_kernel.engine,
             pid,
             relay_port,
             wfp_enforced,

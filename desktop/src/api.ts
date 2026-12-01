@@ -856,6 +856,8 @@ function devMachineId(): string {
 
 // ---------------------------------------------------------------------------
 
+let cachedKernelsList: KernelInfo[] | null = null;
+
 export const api = {
   shell(): Promise<Shell> {
     if (isDesktop) return cmd<Shell>("shell_state");
@@ -1576,7 +1578,12 @@ export const api = {
     cmd<ProfileLaunchGuardStatus>("launch_guard_lock", { profileId, reason: reason ?? null }),
 
   // ---- Pro: multi-kernel management -------------------------------------
-  kernelsList: (): Promise<KernelInfo[]> => cmd<KernelInfo[]>("kernels_list"),
+  cachedKernels: (): KernelInfo[] | null => cachedKernelsList,
+  kernelsList: async (): Promise<KernelInfo[]> => {
+    const list = await cmd<KernelInfo[]>("kernels_list");
+    cachedKernelsList = list;
+    return list;
+  },
   kernelDownload: (kernelId: string): Promise<{ started: boolean; already_running?: boolean }> =>
     cmd("kernel_download", { kernelId }),
   kernelDownloadStatus: (): Promise<Record<string, KernelDownloadProgress>> =>

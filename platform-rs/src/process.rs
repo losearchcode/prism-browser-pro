@@ -200,41 +200,76 @@ mod win {
     // windows-sys 0.61 dropped the BOOL/TRUE aliases; the callback signature
     // is now plainly i32. Named here rather than discovered on a rented
     // machine.
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use std::collections::{HashSet, VecDeque};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
     };
 
     struct Search {
-        pid: u32,
+        pids: HashSet<u32>,
         posted: bool,
     }
 
-    /// Posts WM_CLOSE to every visible top-level window belonging to `pid`.
-    ///
-    /// Every one rather than the first: Chromium's browser process owns a
-    /// window per open browser window, and closing one of three leaves the
-    /// other two — and the wait loop then times out and kills, losing exactly
-    /// what this was meant to save.
-    ///
-    /// Visible only. Chromium keeps hidden message-only windows for its own
-    /// plumbing, and WM_CLOSE to one of those is either ignored or worse.
+    fn collect_process_subtree(root_pid: u32) -> HashSet<u32> {
+        let mut pids = HashSet::from([root_pid]);
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return pids;
+        }
+
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                edges.push((entry.th32ParentProcessID, entry.th32ProcessID));
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+
+        let mut queue = VecDeque::from([root_pid]);
+        while let Some(parent) = queue.pop_front() {
+            for &(p, child) in &edges {
+                if p == parent && child != 0 && pids.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+        pids
+    }
+
+    /// Posts WM_CLOSE to every visible top-level window belonging to `pid` or
+    /// any of its descendant processes (covering Gecko/Camoufox launcher-spawned
+    /// browser windows as well as Chromium's browser windows).
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> i32 {
         let search = unsafe { &mut *(param as *mut Search) };
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        if pid == search.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+        if search.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd) } != 0 {
             if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
                 search.posted = true;
             }
         }
         // Keep enumerating. Returning FALSE here would stop at the first
-        // window, which is the bug described above.
+        // window, which leaves secondary windows open.
         1
     }
 
     pub fn post_close(pid: u32) -> bool {
-        let mut search = Search { pid, posted: false };
+        let mut search = Search {
+            pids: collect_process_subtree(pid),
+            posted: false,
+        };
         // SAFETY: `visit` is a valid callback and `search` outlives the call —
         // EnumWindows is synchronous and does not retain the pointer.
         unsafe { EnumWindows(Some(visit), &mut search as *mut Search as isize) };

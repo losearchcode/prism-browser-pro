@@ -975,3 +975,35 @@
   ```powershell
   git reset --hard HEAD~1
   ```
+
+---
+
+## Entry #38 — 2026-12-01 19:49 (+08:00) | 内核校验指纹缓存、前端 SWR 预热、Windows Camoufox 启动/关闭树修复与 `v0.7.5.5` 发布
+
+- **操作内容**：
+  1. **内核校验状态指纹缓存与首次并发扫描**（`agent/src/kernels.rs`、`agent/src/ipc.rs`）：
+     - 引入基于可执行文件路径、文件大小、`mtime` 纳秒、清单版本号及期望 SHA-256 的进程内缓存 `VERIFICATION_CACHE`，将全量 SHA-256 计算缓存复用；
+     - `list_with_status` 使用 `std::thread::scope` 对多内核执行并发检查，下载完成或删除后调用 `invalidate_verification_cache` 失效对应条目；
+     - `status` 探测走 `verify_kernel_cached`，而 `resolve_for_launch` 与显式 `verify_kernel` 仍执行非缓存全量 SHA-256 校验，确保启动安全性不降级。
+  2. **前端内核列表 SWR 内存缓存与后台预热**（`desktop/src/api.ts`、`desktop/src/App.tsx`、`desktop/src/components/KernelsView.tsx`、`desktop/src/components/ProfileDialog.tsx`）：
+     - 新增模块级 `cachedKernelsList` 与 `api.cachedKernels()`，在 `App.tsx` 挂载阶段后台预热内核列表，并在 `KernelsView` 与 `ProfileDialog` 初始化时优先使用缓存立即渲染。
+  3. **Windows Camoufox 启动参数与进程子树关闭修复**（`agent/src/gecko_launcher.rs`、`platform-rs/Cargo.toml`、`platform-rs/src/process.rs`）：
+     - `gecko_launcher.rs` 抽取 `build_gecko_args`，补充 `-allow-downgrade` 与 `MOZ_ALLOW_DOWNGRADE=1`、Windows 下的 `-wait-for-browser`、清理 `MOZ_LAUNCHER_PROCESS`、移除起始 URL 前多余的 `--` 分隔符并将 `create_no_window` 设为 `false`；
+     - `platform-rs` 引入 `Win32_System_Diagnostics_ToolHelp` 特性，在 `win::post_close` 中通过 `collect_process_subtree` 遍历并投递 `WM_CLOSE` 至整个进程子树，解决 Windows 下 Camoufox 多进程无法完整退出问题。
+  4. **构建并发布 `v0.7.5.5` Windows 便携版**（`scripts/build-portable-release.ps1`、`prism` `main` + `v0.7.5.5`）：
+     - 通过 `scripts/build-portable-release.ps1 -Version "0.7.5.5" -RebuildGateway` 重编：
+       - `target/release/fury-desktop.exe`（`21,983,232` 字节，SHA-256：`e2807fc4262c1f6a6f7128ba2532e50aa284972cdbe162dfcd19651ff94f1b42`，内置 `0.7.5.5`）
+       - `target/release/fury-agent.exe` 与 `desktop/src-tauri/binaries/fury-agent-x86_64-pc-windows-msvc.exe`（均 `23,680,512` 字节，SHA-256：`5c210406e505a8f3f344e12e6c79a4ebb3c6d91020792f2d1cfbe30ce57d0f42`，运行时输出 `fury-agent 0.7.5.5`）
+       - `target/release/mz-net-gateway.exe`、`desktop/src-tauri/binaries/mz-net-gateway.exe` 与 `services/net-gateway/bin/mz-net-gateway.exe`（均 `39,627,264` 字节，SHA-256：`e2acf04c23cab0d040da441e1d7c4595d3bd60646e2b690caa8e0593a6c5a5d4`）
+       - `dist-release/prism-browser-pro-0.7.5.5-windows-x64-portable.zip`（`32,038,344` 字节，SHA-256：`4bc7af48cd9a997c52a37b142ea131556e3ad1bcf0b2c000af97d8d42481621d`）与 `dist-release/latest-portable.json`（`"version": "0.7.5.5"`）。
+     - 基于本地 `main^{tree}` 生成脱敏提交 `prism-publish` 与附注标签 `v0.7.5.5` 推送至 `prism`。
+- **验证结果**：
+  - 核心与桌面测试（`a18f1e5`）：`fury-agent` `339 passed; 0 failed; 3 ignored`、`fury-desktop` `48 passed; 0 failed`、`fury-platform` `19 passed; 0 failed`；前端构建 `119 modules transformed`（Release `2.65s`），`fury-desktop.exe` 优化编译通过，退出码 `0`。
+  - 全仓库隐私扫描（本机用户路径、盘符路径、个人邮箱及测试订阅关键字）：零命中。
+- **Git Commit / Tag**：
+  - 本地提交：`checkpoint/36-kernel-cache-perf-and-camoufox-win-launch`（`a18f1e5`）→ `checkpoint/37-release-v0.7.5.5`（本地 `main`）
+  - 公开仓库发布 Tag：`v0.7.5.5`（remote `prism`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```

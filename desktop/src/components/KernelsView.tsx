@@ -19,13 +19,13 @@ export function KernelsView({
   const { say } = useI18n();
   const { pt } = useProI18n();
 
-  const [kernels, setKernels] = useState<KernelInfo[]>([]);
+  const [kernels, setKernels] = useState<KernelInfo[]>(() => api.cachedKernels() ?? []);
   const [downloads, setDownloads] = useState<Record<string, KernelDownloadProgress>>({});
   const [localPaths, setLocalPaths] = useState<Record<string, string>>({});
   const [category, setCategory] = useState<EngineCategory>("chromium");
   const [selectedId, setSelectedId] = useState<string>("");
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => (api.cachedKernels()?.length ?? 0) === 0);
 
   const load = async () => {
     try {

@@ -273,6 +273,49 @@ user_pref("browser.tabs.warnOnClose", false);
     )
 }
 
+pub(crate) fn build_gecko_args(
+    ff_profile_dir: &Path,
+    overrides: &fury_shared::overrides::MachineOverrides,
+    start_urls: &[String],
+) -> Result<Vec<String>> {
+    let mut args = vec![
+        "-profile".to_string(),
+        ff_profile_dir.to_string_lossy().to_string(),
+        "-no-remote".to_string(),
+        // Allow switching cleanly between Camoufox 159/158/156/152 on the same profile.
+        "-allow-downgrade".to_string(),
+    ];
+    #[cfg(windows)]
+    {
+        // Keep the Windows launcher process attached until the real browser exits so
+        // Agent's reaper and Job Object do not mistake launcher handoff for exit.
+        args.push("-wait-for-browser".to_string());
+    }
+    if let Some(launch) = &overrides.launch {
+        if launch.headless == Some(true) {
+            args.push("-headless".to_string());
+        }
+        if launch.window_mode == Some(fury_shared::overrides::WindowMode::Custom) {
+            if let Some(w) = launch.window_width {
+                args.push("-width".to_string());
+                args.push(w.to_string());
+            }
+            if let Some(h) = launch.window_height {
+                args.push("-height".to_string());
+                args.push(h.to_string());
+            }
+        }
+    }
+
+    for url in start_urls {
+        if url.trim().is_empty() {
+            continue;
+        }
+        args.push(crate::launcher::validate_http_start_url(url)?);
+    }
+    Ok(args)
+}
+
 pub fn spawn(spec: &GeckoLaunchSpec<'_>) -> Result<fury_platform::ManagedChild> {
     let ff_profile_dir = spec.profile_dir.join("firefox-profile");
     let tmp_dir = spec.runtime_tmp_dir;
@@ -300,56 +343,27 @@ pub fn spawn(spec: &GeckoLaunchSpec<'_>) -> Result<fury_platform::ManagedChild> 
 
     let cfg = build_camoufox_config(spec.persona, spec.context, spec.major_version);
     let camou_env = split_camou_env_chunks(&cfg)?;
-
-    let mut args = vec![
-        "-profile".to_string(),
-        ff_profile_dir.to_string_lossy().to_string(),
-        "-no-remote".to_string(),
-    ];
-    if let Some(launch) = &spec.overrides.launch {
-        if launch.headless == Some(true) {
-            args.push("-headless".to_string());
-        }
-        if launch.window_mode == Some(fury_shared::overrides::WindowMode::Custom) {
-            if let Some(w) = launch.window_width {
-                args.push("-width".to_string());
-                args.push(w.to_string());
-            }
-            if let Some(h) = launch.window_height {
-                args.push("-height".to_string());
-                args.push(h.to_string());
-            }
-        }
-    }
-
-    let mut validated_urls = Vec::new();
-    for url in spec.start_urls {
-        if url.trim().is_empty() {
-            continue;
-        }
-        validated_urls.push(crate::launcher::validate_http_start_url(url)?);
-    }
-    if !validated_urls.is_empty() {
-        args.push("--".to_string());
-        args.extend(validated_urls);
-    }
+    let args = build_gecko_args(&ff_profile_dir, spec.overrides, spec.start_urls)?;
 
     let tmp_str = tmp_dir.to_string_lossy().to_string();
     let mut env_set = vec![
         ("TEMP".to_string(), tmp_str.clone()),
         ("TMP".to_string(), tmp_str),
+        ("MOZ_ALLOW_DOWNGRADE".to_string(), "1".to_string()),
     ];
     for (k, v) in camou_env {
         env_set.push((k, v));
     }
+    let mut env_remove = crate::launcher::PROXY_ENV_VARS.to_vec();
+    env_remove.push("MOZ_LAUNCHER_PROCESS");
 
     let child = fury_platform::spawn_unprivileged(&fury_platform::SpawnOptions {
         program: spec.binary_path,
         args: &args,
-        env_remove: &crate::launcher::PROXY_ENV_VARS,
+        env_remove: &env_remove,
         env_set: &env_set,
         inherit_handles: &[],
-        create_no_window: cfg!(windows),
+        create_no_window: false,
         force_restricted_token: false,
     })?;
     Ok(child)
@@ -425,5 +439,19 @@ mod tests {
         assert!(crate::launcher::validate_http_start_url("https://example.com").is_ok());
         assert!(crate::launcher::validate_http_start_url("--no-proxy-server").is_err());
         assert!(crate::launcher::validate_http_start_url("file:///etc/passwd").is_err());
+
+        let args = build_gecko_args(
+            Path::new("C:/tmp/ff-profile"),
+            &fury_shared::overrides::MachineOverrides::default(),
+            &["http://fury.invalid/abc/".to_string()],
+        )
+        .unwrap();
+        assert!(args.contains(&"-profile".to_string()));
+        assert!(args.contains(&"-no-remote".to_string()));
+        assert!(args.contains(&"-allow-downgrade".to_string()));
+        #[cfg(windows)]
+        assert!(args.contains(&"-wait-for-browser".to_string()));
+        assert!(!args.contains(&"--".to_string()));
+        assert!(args.ends_with(&["http://fury.invalid/abc/".to_string()]));
     }
 }

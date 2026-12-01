@@ -498,6 +498,7 @@ export function App() {
       void api.proxies().then(setProxyList, () => {});
       void api.gatewayStatus().then((st) => setGatewayRunning(st.running), () => {});
       void api.subscriptionNodes(null).then(setSubNodes, () => {});
+      void api.kernelsList().catch(() => {});
       void api.launchGuardListLocked().then(
         (list) => setLockedGuards(new Map(list.map((g) => [g.profile_id, g]))),
         () => {},
