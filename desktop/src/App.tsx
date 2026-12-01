@@ -98,6 +98,7 @@ export function App() {
   const startupNetInit = useRef(false);
   const [subNodes, setSubNodes] = useState<SubscriptionNodeRow[]>([]);
   const [gatewayProbeActions, setGatewayProbeActions] = useState<Map<string, ProxyAction>>(new Map());
+  const [directProbeActions, setDirectProbeActions] = useState<Map<string, ProxyAction>>(() => new Map());
   const [lockedGuards, setLockedGuards] = useState<Map<string, ProfileLaunchGuardRow>>(new Map());
   const [gatewayBindings, setGatewayBindings] = useState<Map<string, ProfileGatewayBinding>>(new Map());
   const [envLockModal, setEnvLockModal] = useState<{
@@ -859,21 +860,39 @@ export function App() {
   };
 
   const checkDirectProfile = async (p: Profile) => {
+    setDirectProbeActions((prev) =>
+      new Map(prev).set(p.id, { action: "check", status: "pending", exit: prev.get(p.id)?.exit }),
+    );
     try {
       const r = await api.clientNetworkCheckLocal();
       if (clientNet?.network_mode === "direct") {
         setLocalNetCheck(r);
       }
-      if (r.ok) {
-        setNotice({
-          text: `${p.name} · ${[r.country_code || r.country, r.city].filter(Boolean).join("/")} (${r.ip ?? ""})${r.latency_ms != null ? ` · ${r.latency_ms} ms` : ""}`,
-          forProfile: null,
-        });
-      } else {
-        setError(r.error ?? t("px.checkBad"));
-      }
+      setDirectProbeActions((prev) =>
+        new Map(prev).set(p.id, {
+          action: "check",
+          status: r.ok ? "ok" : "error",
+          ms: r.latency_ms ?? undefined,
+          exit: r.ok
+            ? {
+                ip: r.ip,
+                country: r.country_code || r.country,
+                city: r.city,
+                timezone: r.timezone,
+              }
+            : prev.get(p.id)?.exit,
+          error: r.ok ? undefined : (r.error ?? t("px.checkBad")),
+        }),
+      );
     } catch (e) {
-      setError(say(e));
+      setDirectProbeActions((prev) =>
+        new Map(prev).set(p.id, {
+          action: "check",
+          status: "error",
+          exit: prev.get(p.id)?.exit,
+          error: say(e),
+        }),
+      );
     }
   };
 
@@ -2161,6 +2180,7 @@ export function App() {
               gatewayBindings={gatewayBindings}
               subNodes={new Map(subNodes.map((n) => [n.id, n]))}
               gatewayProbeActions={gatewayProbeActions}
+              directProbeActions={directProbeActions}
               onCheckGatewayProfile={checkGatewayProfile}
               onCheckDirectProfile={checkDirectProfile}
               onToggleGuardLock={async (p, currentlyLocked) => {

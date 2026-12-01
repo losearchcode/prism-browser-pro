@@ -30,6 +30,7 @@ export interface NetworkChipProps {
   check?: ProxyAction;
   rotation?: ProxyAction;
   gwCheck?: ProxyAction;
+  directCheck?: ProxyAction;
   exit: ProxyExit | null;
   shared: number;
   canReveal: boolean;
@@ -55,12 +56,13 @@ function deriveStatus(
     check?: ProxyAction;
     rotation?: ProxyAction;
     gwCheck?: ProxyAction;
+    directCheck?: ProxyAction;
     exit: ProxyExit | null;
     gw?: ProfileGatewayBinding;
     primaryNode?: SubscriptionNodeRow;
   },
 ): NetStatus {
-  const { check, rotation, gwCheck, exit, gw, primaryNode } = opts;
+  const { check, rotation, gwCheck, directCheck, exit, gw, primaryNode } = opts;
   if (kind === "proxy") {
     if (check?.status === "pending" || rotation?.status === "pending") return "pending";
     if (check?.status === "error" || rotation?.status === "error") return "fail";
@@ -76,6 +78,9 @@ function deriveStatus(
     if (primaryNode?.status === "healthy" || !!gw?.expected_ip) return "ok";
     return "unchecked";
   }
+  if (directCheck?.status === "pending") return "pending";
+  if (directCheck?.status === "error") return "fail";
+  if (directCheck?.status === "ok") return "ok";
   return kind === "direct" ? "ok" : "unchecked";
 }
 
@@ -119,6 +124,7 @@ export function NetworkChip(props: NetworkChipProps) {
     check,
     rotation,
     gwCheck,
+    directCheck,
     exit,
     shared,
     canReveal,
@@ -136,7 +142,7 @@ export function NetworkChip(props: NetworkChipProps) {
   const { pt } = useProI18n();
 
   const kind = deriveKind(p, gw);
-  const status = deriveStatus(kind, { check, rotation, gwCheck, exit, gw, primaryNode });
+  const status = deriveStatus(kind, { check, rotation, gwCheck, directCheck, exit, gw, primaryNode });
   const os = deriveOs(p.persona_id);
   const kernelLabel = kernelLabelFor(p);
   const platform = platformOf(p.start_urls);
@@ -147,19 +153,23 @@ export function NetworkChip(props: NetworkChipProps) {
       ? exit?.country ?? null
       : kind === "gateway" || kind === "chain"
         ? gwCheck?.exit?.country ?? gw?.expected_country ?? landingNode?.country_code ?? primaryNode?.country_code ?? null
-        : null;
+        : directCheck?.exit?.country ?? null;
+  const city =
+    kind === "direct" || kind === "none"
+      ? directCheck?.exit?.city ?? null
+      : null;
   const ip =
     kind === "proxy"
       ? exit?.ip ?? null
       : kind === "gateway" || kind === "chain"
         ? gwCheck?.exit?.ip ?? gw?.expected_ip ?? landingNode?.exit_ip ?? primaryNode?.exit_ip ?? null
-        : null;
+        : directCheck?.exit?.ip ?? null;
   const latency =
     kind === "proxy"
       ? check?.ms ?? null
       : kind === "gateway" || kind === "chain"
         ? gwCheck?.ms ?? primaryNode?.latency_ms ?? null
-        : null;
+        : directCheck?.ms ?? null;
 
   const flagGlyph = country ? flag(country) : "";
 
@@ -615,6 +625,32 @@ export function NetworkChip(props: NetworkChipProps) {
                     </>
                   )}
 
+                  {(kind === "direct" || kind === "none") && (
+                    <>
+                      {ip && (
+                        <>
+                          <dt>{pt("nc.exitIp")}</dt>
+                          <dd className="mono">{ip}</dd>
+                        </>
+                      )}
+                      {(country || city) && (
+                        <>
+                          <dt>{pt("nc.country")}</dt>
+                          <dd>
+                            {flagGlyph && <span className="flag">{flagGlyph} </span>}
+                            {[country, city].filter(Boolean).join(" / ")}
+                          </dd>
+                        </>
+                      )}
+                      {latency != null && (
+                        <>
+                          <dt>{pt("nc.latency")}</dt>
+                          <dd className="mono">{latency} ms</dd>
+                        </>
+                      )}
+                    </>
+                  )}
+
                   <dt>{pt("nc.os")}</dt>
                   <dd>{os.label}</dd>
                 </dl>
@@ -651,6 +687,11 @@ export function NetworkChip(props: NetworkChipProps) {
                     {gwCheck.error ?? t("px.checkBad")}
                   </div>
                 )}
+                {directCheck?.status === "error" && (
+                  <div className="warn small netCardNote netCardErr">
+                    {directCheck.error ?? t("px.checkBad")}
+                  </div>
+                )}
 
                 {(onCheck || onRotate || onEdit || onDetail) && (
                   <div className="netCardActions">
@@ -660,12 +701,15 @@ export function NetworkChip(props: NetworkChipProps) {
                         className="ghost"
                         disabled={busy || isChecking}
                         onClick={() => {
-                          clearTimers();
-                          setActiveStage(null);
+                          keepOpen();
                           onCheck();
                         }}
                       >
-                        {isChecking ? t("px.checking") : pt("tbl.checkProxy")}
+                        {isChecking
+                          ? t("px.checking")
+                          : kind === "direct" || kind === "none"
+                            ? pt("net.checkLocal")
+                            : pt("tbl.checkProxy")}
                       </button>
                     )}
                     {onRotate && (

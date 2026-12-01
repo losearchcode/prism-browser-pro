@@ -914,3 +914,36 @@
   ```powershell
   git reset --hard HEAD~1
   ```
+
+---
+
+## Entry #36 — 2026-12-01 16:48 (+08:00) | 直连浮窗原位检测、直连开启二次确认、代理池排版重构与 `v0.7.5.3` 发布
+
+- **操作内容**：
+  1. **直连环境检测改为悬浮窗原位展示**（`desktop/src/{proxyAction.ts, App.tsx, components/ProfileTable.tsx, components/NetworkChip.tsx}`）：
+     - 将行级直连本地网络探测状态收归 `directProbeActions`，点击「检测本地网络」后通过 `keepOpen()` 保持阶段悬浮窗开启，并原位渲染出口 IP、国家/城市、延迟与错误详情，不再跳转到顶部全局通知栏。
+  2. **无代理直连默认关闭与防 IP 泄露二次确认**（`desktop/src/{components/ProfileDialog.tsx, i18nPro.ts, styles.css}`）：
+     - 「允许无代理直连启动」在新建与切入「不使用代理（本地直连）」分页时均保持默认关闭，保存时不再隐式打开 `allow_no_proxy`；主动拨动开启时先弹出显眼黄色风险确认框提示实体机公网 IP 外泄风险，用户显式确认后才启用。
+  3. **代理池视图排版对齐、折叠记忆与多维筛选**（`desktop/src/components/SubscriptionsView.tsx`、`i18nPro.ts`、`styles.css`）：
+     - 统一双列添加/导入卡片底部的「保存并同步」与「导入节点」按键基线水平对齐；
+     - 为收起/展开「添加导入」与「订阅列表」增加 `localStorage` 记忆（`prism.subs.showSetup` / `prism.subs.showSubs`）；
+     - 订阅源下拉框（取消 100% 宽度拉伸）与「仅孤立节点」开关同行排布，「批量真连接体检 (N)」移至该行右侧并按当前筛选结果实时显示探测数量；
+     - 搜索框下移至第二行，同行追加「地区」、「状态」、「协议」三个筛选下拉框及「重置筛选」按钮。
+  4. **构建并发布 `v0.7.5.3` Windows 便携版**（`scripts/build-portable-release.ps1`、`prism` `main` + `v0.7.5.3`）：
+     - 通过 `scripts/build-portable-release.ps1 -Version "0.7.5.3" -RebuildGateway` 统一重编：
+       - `target/release/fury-desktop.exe`（`21,984,768` 字节，SHA-256：`c13ae331a8b3c77879f7d38b21545e75027c78f4b083a3aaa9863b1f5cb60314`，内置 `0.7.5.3`）
+       - `target/release/fury-agent.exe` 与 `desktop/src-tauri/binaries/fury-agent-x86_64-pc-windows-msvc.exe`（均 `23,607,808` 字节，SHA-256：`eedaec8a598d2222bc9a20bdec77f53dc64cb88c8719ce151a1f301ea092bd50`，运行时输出 `fury-agent 0.7.5.3`）
+       - `target/release/mz-net-gateway.exe`、`desktop/src-tauri/binaries/mz-net-gateway.exe` 与 `services/net-gateway/bin/mz-net-gateway.exe`（均 `39,627,264` 字节，SHA-256：`5a7c92b9ba2d6b1741209a82275c1cc194b63b1cecb6ea062ac380b6f68715c4`）
+       - `dist-release/prism-browser-pro-0.7.5.3-windows-x64-portable.zip`（`32,013,227` 字节，SHA-256：`6bc56fa24d8a15303161867dba6d9e34584860fb8143b337e1765344e8c8b8e6`）与 `dist-release/latest-portable.json`（`"version": "0.7.5.3"`）。
+     - 生成单次脱敏提交 `prism-publish` 与附注标签 `v0.7.5.3` 并推送至 `prism`。
+- **验证结果**：
+  - `cargo test -p fury-desktop`：`48 passed; 0 failed`（`53.15s`）。
+  - Release 前端构建（`tsc --noEmit && vite build`）：`119 modules transformed`（`2.98s`）及 `fury-desktop.exe` 全量优化编译通过，退出码 `0`。
+  - 全仓库隐私扫描（本机用户路径、盘符路径、个人邮箱及测试订阅关键字）：零命中。
+- **Git Commit / Tag**：
+  - 本地提交：`checkpoint/32-direct-popover-safety-and-subs-toolbar`（`abde7e9`）→ `checkpoint/33-release-v0.7.5.3`（本地 `main`）
+  - 公开仓库发布 Tag：`v0.7.5.3`（remote `prism`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```

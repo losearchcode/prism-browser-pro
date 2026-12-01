@@ -13,6 +13,37 @@ import { Icon } from "./Icon";
 import { Select } from "./Select";
 import { Switch } from "./Switch";
 
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    // Ignore storage unavailability
+  }
+  return fallback;
+}
+
+function writeBoolPref(key: string, value: boolean): void {
+  try {
+    window.localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+type NodeStatusKind = "healthy" | "failed" | "untested";
+
+function classifyNodeStatus(n: SubscriptionNodeRow): NodeStatusKind {
+  if (n.status === "healthy" || (n.status === "active" && n.latency_ms != null)) {
+    return "healthy";
+  }
+  if (n.status === "failed" || (n.last_checked_at != null && n.latency_ms == null)) {
+    return "failed";
+  }
+  return "untested";
+}
+
 function fmtGb(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 GB";
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
@@ -543,12 +574,31 @@ export function SubscriptionsView({
   const [uriText, setUriText] = useState("");
   const [filterSub, setFilterSub] = useState<string>("all");
   const [orphanOnly, setOrphanOnly] = useState(false);
+  const [filterRegion, setFilterRegion] = useState<string>("all");
+  const [filterStatus, setFilterStatus] = useState<"all" | NodeStatusKind>("all");
+  const [filterProto, setFilterProto] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [probingId, setProbingId] = useState<string | null>(null);
-  const [showSetup, setShowSetup] = useState(true);
-  const [showSubs, setShowSubs] = useState(true);
+  const [showSetup, setShowSetup] = useState(() => readBoolPref("prism.subs.showSetup", true));
+  const [showSubs, setShowSubs] = useState(() => readBoolPref("prism.subs.showSubs", true));
   const [editingSub, setEditingSub] = useState<SubscriptionRow | null>(null);
   const [editingNode, setEditingNode] = useState<SubscriptionNodeRow | null>(null);
+
+  const toggleSetup = () => {
+    setShowSetup((prev) => {
+      const next = !prev;
+      writeBoolPref("prism.subs.showSetup", next);
+      return next;
+    });
+  };
+
+  const toggleSubs = () => {
+    setShowSubs((prev) => {
+      const next = !prev;
+      writeBoolPref("prism.subs.showSubs", next);
+      return next;
+    });
+  };
 
   const loadAll = async () => {
     try {
@@ -707,14 +757,76 @@ export function SubscriptionsView({
     return counts;
   }, [nodes]);
 
+  const scopedSourceNodes = useMemo(
+    () =>
+      nodes.filter((n) => {
+        if (filterSub === "manual" && n.subscription_id) return false;
+        if (filterSub !== "all" && filterSub !== "manual" && n.subscription_id !== filterSub) {
+          return false;
+        }
+        if (orphanOnly && !n.is_orphaned) return false;
+        return true;
+      }),
+    [nodes, filterSub, orphanOnly],
+  );
+
+  const regionOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    let unknown = 0;
+    for (const n of scopedSourceNodes) {
+      const code = (n.country_code ?? "").trim().toUpperCase();
+      if (code) counts.set(code, (counts.get(code) ?? 0) + 1);
+      else unknown += 1;
+    }
+    const items = Array.from(counts.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([code, count]) => ({ value: code, label: `${code} (${count})` }));
+    if (unknown > 0) {
+      items.push({ value: "__unknown__", label: `${pt("sub.filterRegionUnknown")} (${unknown})` });
+    }
+    return items;
+  }, [scopedSourceNodes, pt]);
+
+  const protoOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const n of scopedSourceNodes) {
+      const proto = (n.protocol ?? "").trim().toLowerCase();
+      if (proto) counts.set(proto, (counts.get(proto) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([proto, count]) => ({ value: proto, label: `${proto.toUpperCase()} (${count})` }));
+  }, [scopedSourceNodes]);
+
+  useEffect(() => {
+    if (filterRegion !== "all" && !regionOptions.some((o) => o.value === filterRegion)) {
+      setFilterRegion("all");
+    }
+  }, [filterRegion, regionOptions]);
+
+  useEffect(() => {
+    if (filterProto !== "all" && !protoOptions.some((o) => o.value === filterProto)) {
+      setFilterProto("all");
+    }
+  }, [filterProto, protoOptions]);
+
+  const hasExtraFilters =
+    query.trim() !== "" || filterRegion !== "all" || filterStatus !== "all" || filterProto !== "all";
+
   const filteredNodes = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return nodes.filter((n) => {
-      if (filterSub === "manual" && n.subscription_id) return false;
-      if (filterSub !== "all" && filterSub !== "manual" && n.subscription_id !== filterSub) {
+    return scopedSourceNodes.filter((n) => {
+      if (filterRegion === "__unknown__") {
+        if ((n.country_code ?? "").trim() !== "") return false;
+      } else if (filterRegion !== "all") {
+        if ((n.country_code ?? "").trim().toUpperCase() !== filterRegion) return false;
+      }
+      if (filterStatus !== "all" && classifyNodeStatus(n) !== filterStatus) {
         return false;
       }
-      if (orphanOnly && !n.is_orphaned) return false;
+      if (filterProto !== "all" && (n.protocol ?? "").trim().toLowerCase() !== filterProto) {
+        return false;
+      }
       if (!q) return true;
       return (
         n.name.toLowerCase().includes(q) ||
@@ -724,7 +836,7 @@ export function SubscriptionsView({
         (n.exit_ip ?? "").toLowerCase().includes(q)
       );
     });
-  }, [nodes, filterSub, orphanOnly, query]);
+  }, [scopedSourceNodes, filterRegion, filterStatus, filterProto, query]);
 
   return (
     <div className="proView">
@@ -767,18 +879,10 @@ export function SubscriptionsView({
                 {pt("sub.gwStop")}
               </button>
             )}
-            <button
-              className="ghost"
-              disabled={busy || filteredNodes.length === 0}
-              onClick={() => void probeBatch(filteredNodes.map((n) => n.id))}
-            >
-              <Icon name="probe" size={14} />{" "}
-              {busy ? pt("sub.probingAll") : pt("sub.probeAll", { n: filteredNodes.length })}
-            </button>
             <button className="ghost" disabled={busy} onClick={() => void loadAll()}>
               <Icon name="refresh" size={14} /> {pt("sub.gwRefresh")}
             </button>
-            <button className="ghost" onClick={() => setShowSetup((v) => !v)}>
+            <button className="ghost" onClick={toggleSetup}>
               {showSetup ? pt("sub.toggleSetupHide") : pt("sub.toggleSetupShow")}
             </button>
           </div>
@@ -787,7 +891,7 @@ export function SubscriptionsView({
 
       {showSetup && (
         <div className="proGrid2">
-          <div className="proCard">
+          <div className="proCard proSetupCard">
             <div className="proCardHead">
               <strong>{pt("sub.addCard")}</strong>
             </div>
@@ -807,7 +911,7 @@ export function SubscriptionsView({
                 onChange={(e) => setSubUrl(e.target.value)}
               />
             </div>
-            <div className="row" style={{ justifyContent: "flex-end" }}>
+            <div className="proSetupCardFoot">
               <button
                 className="primary"
                 disabled={busy || !subUrl.trim()}
@@ -818,7 +922,7 @@ export function SubscriptionsView({
             </div>
           </div>
 
-          <div className="proCard">
+          <div className="proCard proSetupCard">
             <div className="proCardHead">
               <strong>{pt("sub.importCard")}</strong>
             </div>
@@ -829,7 +933,7 @@ export function SubscriptionsView({
               value={uriText}
               onChange={(e) => setUriText(e.target.value)}
             />
-            <div className="row" style={{ justifyContent: "flex-end" }}>
+            <div className="proSetupCardFoot">
               <button
                 className="ghost"
                 disabled={busy || !uriText.trim()}
@@ -846,7 +950,7 @@ export function SubscriptionsView({
         <div className="proCard">
           <div className="proCardHead" style={{ marginBottom: showSubs ? undefined : 0 }}>
             <strong>{pt("sub.listTitle", { n: subs.length })}</strong>
-            <button type="button" className="ghost" onClick={() => setShowSubs((v) => !v)}>
+            <button type="button" className="ghost" onClick={toggleSubs}>
               {showSubs ? pt("sub.toggleSubsHide") : pt("sub.toggleSubsShow")}
             </button>
           </div>
@@ -921,38 +1025,105 @@ export function SubscriptionsView({
         </div>
       )}
 
-      <div className="proNodeFilterBar">
-        <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-          <Select
-            value={filterSub}
-            aria-label={pt("sub.filterSource")}
-            style={{ minWidth: 210, maxWidth: 300 }}
-            onChange={(e) => setFilterSub(e.target.value)}
+      <div className="proNodeToolbar">
+        <div className="proNodeToolbarRow">
+          <div className="proNodeSourceGroup">
+            <Select
+              className="proFilterSelect"
+              value={filterSub}
+              aria-label={pt("sub.filterSource")}
+              onChange={(e) => setFilterSub(e.target.value)}
+            >
+              <option value="all">{pt("sub.filterAll", { n: nodes.length })}</option>
+              <option value="manual">{pt("sub.filterManual", { n: manualCount })}</option>
+              {subs.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} ({subNodeCounts.get(s.id) ?? 0})
+                </option>
+              ))}
+            </Select>
+            <label className="row" style={{ gap: 8, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}>
+              <Switch
+                checked={orphanOnly}
+                label={pt("sub.filterOrphan")}
+                onChange={setOrphanOnly}
+              />
+              <span className="small muted">{pt("sub.filterOrphan")}</span>
+            </label>
+          </div>
+          <button
+            type="button"
+            className="ghost"
+            style={{ marginLeft: "auto", whiteSpace: "nowrap", flexShrink: 0 }}
+            disabled={busy || filteredNodes.length === 0}
+            onClick={() => void probeBatch(filteredNodes.map((n) => n.id))}
           >
-            <option value="all">{pt("sub.filterAll", { n: nodes.length })}</option>
-            <option value="manual">{pt("sub.filterManual", { n: manualCount })}</option>
-            {subs.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name} ({subNodeCounts.get(s.id) ?? 0})
+            <Icon name="probe" size={14} />{" "}
+            {busy ? pt("sub.probingAll") : pt("sub.probeAll", { n: filteredNodes.length })}
+          </button>
+        </div>
+
+        <div className="proNodeSearchRow">
+          <input
+            type="search"
+            style={{ flex: "1 1 240px", minWidth: 200 }}
+            placeholder={pt("sub.searchPlaceholder")}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <Select
+            className="proFilterSelectSm"
+            value={filterRegion}
+            aria-label={pt("sub.filterRegionAll")}
+            onChange={(e) => setFilterRegion(e.target.value)}
+          >
+            <option value="all">{pt("sub.filterRegionAll")}</option>
+            {regionOptions.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
               </option>
             ))}
           </Select>
-          <label className="row" style={{ gap: 8, cursor: "pointer", whiteSpace: "nowrap" }}>
-            <Switch
-              checked={orphanOnly}
-              label={pt("sub.filterOrphan")}
-              onChange={setOrphanOnly}
-            />
-            <span className="small muted">{pt("sub.filterOrphan")}</span>
-          </label>
+          <Select
+            className="proFilterSelectSm"
+            value={filterStatus}
+            aria-label={pt("sub.filterStatusAll")}
+            onChange={(e) => setFilterStatus(e.target.value as "all" | NodeStatusKind)}
+          >
+            <option value="all">{pt("sub.filterStatusAll")}</option>
+            <option value="healthy">{pt("sub.statusOk")}</option>
+            <option value="failed">{pt("sub.statusFail")}</option>
+            <option value="untested">{pt("sub.statusUntested")}</option>
+          </Select>
+          <Select
+            className="proFilterSelectSm"
+            value={filterProto}
+            aria-label={pt("sub.filterProtoAll")}
+            onChange={(e) => setFilterProto(e.target.value)}
+          >
+            <option value="all">{pt("sub.filterProtoAll")}</option>
+            {protoOptions.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </Select>
+          {hasExtraFilters && (
+            <button
+              type="button"
+              className="ghost"
+              style={{ whiteSpace: "nowrap" }}
+              onClick={() => {
+                setQuery("");
+                setFilterRegion("all");
+                setFilterStatus("all");
+                setFilterProto("all");
+              }}
+            >
+              {pt("sub.filterReset")}
+            </button>
+          )}
         </div>
-        <input
-          type="search"
-          style={{ flex: "1 1 260px", minWidth: 220, maxWidth: 420 }}
-          placeholder={pt("sub.searchPlaceholder")}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
       </div>
 
       <div className="proNodeTableWrap">
@@ -980,15 +1151,11 @@ export function SubscriptionsView({
             </thead>
             <tbody>
               {filteredNodes.map((n) => {
-                const isHealthy =
-                  n.status === "healthy" || (n.status === "active" && n.latency_ms != null);
-                const isFailed =
-                  n.status === "failed" ||
-                  (!isHealthy && n.last_checked_at != null && n.latency_ms == null);
-                const stBadge = isHealthy ? "ok" : isFailed ? "danger" : "";
-                const stLabel = isHealthy
+                const statusKind = classifyNodeStatus(n);
+                const stBadge = statusKind === "healthy" ? "ok" : statusKind === "failed" ? "danger" : "";
+                const stLabel = statusKind === "healthy"
                   ? pt("sub.statusOk")
-                  : isFailed
+                  : statusKind === "failed"
                     ? pt("sub.statusFail")
                     : pt("sub.statusUntested");
                 return (

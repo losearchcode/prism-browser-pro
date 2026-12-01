@@ -302,6 +302,7 @@ export function ProfileDialog({
   /** Permission for THIS profile to open with none. Off unless it was already
    *  on: the refusal is the default and stays the default. */
   const [allowNoProxy, setAllowNoProxy] = useState(editing?.allow_no_proxy ?? false);
+  const [confirmDirectOpen, setConfirmDirectOpen] = useState(false);
   // Empty means "follow the proxy's exit", which is what the agent resolves at
   // launch. Pre-filling Europe/Berlin made every profile ever created claim
   // Berlin — including the ones going out through São Paulo — and made the
@@ -542,7 +543,7 @@ export function ProfileDialog({
         throw new Error(pt("dlg.gwNeedLanding"));
       }
 
-      const effectiveAllowNoProxy = proxyMode === "none" || (!usingGateway && !useProxyId && allowNoProxy);
+      const effectiveAllowNoProxy = !usingGateway && !useProxyId && allowNoProxy;
 
       const savedProfile = await api.saveProfile({
         id: editing?.id ?? "",
@@ -650,9 +651,41 @@ export function ProfileDialog({
           title={t("pd.allowNoProxy")}
           description={allowNoProxy ? t("pd.allowNoProxyOn") : t("pd.proxyRequired")}
           checked={allowNoProxy}
-          onChange={setAllowNoProxy}
+          onChange={(next) => {
+            if (next) {
+              setConfirmDirectOpen(true);
+            } else {
+              setConfirmDirectOpen(false);
+              setAllowNoProxy(false);
+            }
+          }}
         />
       </div>
+      {confirmDirectOpen && !allowNoProxy && (
+        <div className="proDirectConfirm" role="alert">
+          <div className="proDirectConfirmTitle">{pt("dlg.directConfirmTitle")}</div>
+          <div className="proDirectConfirmBody">{pt("dlg.directConfirmBody")}</div>
+          <div className="proDirectConfirmActions">
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => setConfirmDirectOpen(false)}
+            >
+              {pt("dlg.directConfirmCancel")}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                setAllowNoProxy(true);
+                setConfirmDirectOpen(false);
+              }}
+            >
+              {pt("dlg.directConfirmAccept")}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 
@@ -961,7 +994,7 @@ export function ProfileDialog({
                         aria-pressed={proxyMode === "none"}
                         onClick={() => {
                           setProxyMode("none");
-                          setAllowNoProxy(true);
+                          setConfirmDirectOpen(false);
                           setPxCheck(null);
                         }}
                       >
@@ -984,7 +1017,10 @@ export function ProfileDialog({
                           {pxChecking ? pt("dlg.checkingProxy") : pt("dlg.checkDirectBtn")}
                         </button>
                       </div>
-                      <p className="hint" style={{ marginTop: 0 }}>{pt("dlg.proxyNoneNotice")}</p>
+                      <p className="hint" style={{ marginTop: 0 }}>
+                        {allowNoProxy ? pt("dlg.proxyNoneNotice") : pt("dlg.proxyNoneOffNotice")}
+                      </p>
+                      {!needsProxy && noProxyChoice}
                       {renderCheckCard()}
                     </div>
                   </div>
@@ -2322,7 +2358,7 @@ export function ProfileDialog({
               <dt>{pt("dlg.ovProxySection")}</dt>
               <dd className="small">
                 {proxyMode === "none" ? (
-                  pt("dlg.proxyNone")
+                  allowNoProxy ? pt("dlg.proxyNone") : pt("tbl.noProxyBadge")
                 ) : proxyMode === "gateway" && gwPrimaryId ? (
                   <>
                     <span className="proBadge accent" style={{ marginRight: 6 }}>

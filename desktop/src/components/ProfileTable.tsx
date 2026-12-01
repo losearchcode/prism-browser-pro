@@ -98,6 +98,7 @@ export function ProfileTable({
   gatewayBindings,
   subNodes,
   gatewayProbeActions,
+  directProbeActions,
   onCheckGatewayProfile,
   onCheckDirectProfile,
   onToggleGuardLock,
@@ -150,6 +151,7 @@ export function ProfileTable({
   gatewayBindings?: Map<string, ProfileGatewayBinding>;
   subNodes?: Map<string, SubscriptionNodeRow>;
   gatewayProbeActions?: Map<string, ProxyAction>;
+  directProbeActions?: Map<string, ProxyAction>;
   onCheckGatewayProfile?: (p: Profile, gw: ProfileGatewayBinding) => void;
   onCheckDirectProfile?: (p: Profile) => void;
   onToggleGuardLock?: (p: Profile, locked: boolean) => void;
@@ -290,6 +292,7 @@ export function ProfileTable({
           const canEdit = p.permissions.includes("edit_profile");
           const gw = !p.proxy ? gatewayBindings?.get(p.id) : undefined;
           const gwCheck = gw ? gatewayProbeActions?.get(p.id) : undefined;
+          const directCheck = !p.proxy && !gw ? directProbeActions?.get(p.id) : undefined;
           const proxyAction = p.proxy && (p.origin === "local" || p.origin === "team")
             ? proxyActions?.get(proxyActionKey(p.origin, p.proxy.id))
             : undefined;
@@ -298,18 +301,24 @@ export function ProfileTable({
           const canCheckProxy = (p.origin === "local" || p.origin === "team")
             && (p.origin === "local" || me?.role === "owner" || me?.role === "admin");
           const canRotateProxy = p.origin === "local" && !!p.proxy?.has_rotation && canEdit;
-          const checkLabel = (check?.status === "pending" || gwCheck?.status === "pending")
+          const checkLabel = (check?.status === "pending" || gwCheck?.status === "pending" || directCheck?.status === "pending")
             ? t("px.checking")
-            : pt("tbl.checkProxy");
+            : !p.proxy && !gw
+              ? pt("net.checkLocal")
+              : pt("tbl.checkProxy");
           const checkTitle = check?.status === "ok"
             ? t("px.checkOk", { ms: check.ms ?? 0 })
             : gwCheck?.status === "ok"
               ? t("px.checkOk", { ms: gwCheck.ms ?? 0 })
-              : check?.status === "error"
-                ? check.error ?? t("px.checkBad")
-                : gwCheck?.status === "error"
-                  ? gwCheck.error ?? t("px.checkBad")
-                  : checkLabel;
+              : directCheck?.status === "ok"
+                ? t("px.checkOk", { ms: directCheck.ms ?? 0 })
+                : check?.status === "error"
+                  ? check.error ?? t("px.checkBad")
+                  : gwCheck?.status === "error"
+                    ? gwCheck.error ?? t("px.checkBad")
+                    : directCheck?.status === "error"
+                      ? directCheck.error ?? t("px.checkBad")
+                      : checkLabel;
           const exit = proxyExit(proxyAction, { country: p.proxy?.country, ip: p.proxy?.last_ip });
           const locked = p.lock !== null;
           const open = isOpenHere(p, { local, userId: me?.user_id, machine: thisMachine });
@@ -432,6 +441,7 @@ export function ProfileTable({
                   check={check}
                   rotation={rotation}
                   gwCheck={gwCheck}
+                  directCheck={directCheck}
                   exit={exit}
                   shared={shared}
                   canReveal={canReveal}
@@ -588,7 +598,7 @@ export function ProfileTable({
                       icon: "probe",
                       label: checkLabel,
                       title: checkTitle,
-                      disabled: busy || proxyAction?.status === "pending" || gwCheck?.status === "pending",
+                      disabled: busy || proxyAction?.status === "pending" || gwCheck?.status === "pending" || directCheck?.status === "pending",
                       onClick: () => {
                         if (p.proxy && onCheckProxy) onCheckProxy(p);
                         else if (gw && onCheckGatewayProfile) onCheckGatewayProfile(p, gw);
