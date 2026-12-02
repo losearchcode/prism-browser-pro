@@ -345,14 +345,15 @@ const PRO_DICT = {
     "upd.upstreamUpToDate": "当前已跟进至上游 Fury 最新版本（{latest}）。",
     "upd.upstreamOpen": "查看上游更新说明",
 
-    "dlg.proxyNone": "不使用代理（本地直连）",
-    "dlg.proxyNoneNotice": "该环境将不经过外部代理，直接通过本机网络出口访问网页。请勿用于需要 IP 隔离的敏感账号。",
-    "dlg.proxyNoneOffNotice": "当前默认禁用直连，防止实体机真实 IP 意外泄露。确需临时本地调试时，请主动开启下方开关并确认风险提示。",
-    "dlg.directConfirmTitle": "安全确认：开启无代理直连可能暴露本机真实 IP",
-    "dlg.directConfirmBody": "开启「允许无代理直连启动」后，该环境打开的网站将直接使用当前实体机公网 IP 和本地网络出口，不再走隔离代理，容易导致真实 IP 外泄与账号关联。确认仅用于文档查阅或本地调试吗？",
-    "dlg.directConfirmAccept": "确认开启直连",
+    "dlg.proxyNone": "不使用代理（软件网络）",
+    "dlg.proxyNoneNotice": "该环境未配置独立窗口代理，将随「设置 → 网络设置」中软件自身的网络环境联网（系统代理 / 自定义代理 / 内置代理节点 / 直接连接），不会享受单窗口独立 IP 隔离。",
+    "dlg.proxyNoneOffNotice": "当前默认禁止不使用独立代理直接启动，以免误用软件/本机网络导致多环境共享同一出口或暴露真实 IP。确需使用软件网络环境时，请开启下方开关并确认风险提示。",
+    "dlg.directConfirmTitle": "安全确认：使用软件本身的网络环境（无独立代理隔离）",
+    "dlg.directConfirmBody": "开启后，该环境将随「设置 → 网络设置」中软件自身配置的出口联网（若软件网络为直接连接则直接使用实体机公网 IP；若软件网络为系统/自定义/内置代理，则与软件共享同一代理出口），容易引发多窗口同 IP 关联或真实 IP 外泄。确认仅用于文档查阅、测试或临时共用吗？",
+    "dlg.directConfirmAccept": "确认使用软件网络",
     "dlg.directConfirmCancel": "保持关闭（推荐）",
-    "dlg.checkDirectBtn": "检测本机出口",
+    "dlg.clientNetCurrent": "当前软件网络",
+    "dlg.checkDirectBtn": "检测软件网络出口",
     "dlg.checkSavedBtn": "检测代理",
     "dlg.checkGatewayBtn": "检测代理链路",
     "dlg.checkingProxy": "检测中...",
@@ -370,13 +371,15 @@ const PRO_DICT = {
 
     "tbl.index": "编号",
     "tbl.checkProxy": "检测代理",
-    "tbl.directBadge": "本地直连",
+    "tbl.directBadge": "软件网络",
     "tbl.noProxyBadge": "未配代理",
     "nc.kindProxy": "外部代理",
     "nc.kindGateway": "网关节点",
     "nc.kindChain": "链式网关",
-    "nc.kindDirect": "窗口网络（本地直连）",
+    "nc.kindDirect": "窗口网络（跟随软件网络）",
     "nc.kindNone": "未配置代理",
+    "nc.appNetMode": "软件网络模式",
+    "nc.checkAppNet": "检测软件网络",
     "nc.stOk": "连接正常",
     "nc.stFail": "代理失败",
     "nc.stPending": "检测中…",
@@ -404,7 +407,7 @@ const PRO_DICT = {
     "nc.editWindow": "常规设置",
     "nc.editDevice": "设备指纹",
     "nc.failClosed": "Fail-Closed · 代理失效绝不回退直连/软件代理",
-    "nc.directWarn": "用户主动允许本地直连",
+    "nc.directWarn": "用户主动允许使用软件网络（非独立隔离代理）",
     "nc.noProxyGuard": "Fail-Closed · 未配置代理禁止启动",
     "nc.platform": "目标平台",
     "nc.startUrls": "启动网址",
@@ -763,14 +766,15 @@ const PRO_DICT = {
     "upd.upstreamUpToDate": "Synced with latest upstream Fury ({latest}).",
     "upd.upstreamOpen": "View Upstream Release",
 
-    "dlg.proxyNone": "No Proxy (Direct)",
-    "dlg.proxyNoneNotice": "This profile connects directly via host network without an external proxy. Avoid using it for accounts requiring IP isolation.",
-    "dlg.proxyNoneOffNotice": "Direct launch is disabled by default to prevent real host IP leaks. Enable the toggle below and confirm the warning only if local direct access is strictly intended.",
-    "dlg.directConfirmTitle": "Security Warning: Direct Connection Exposes Host Public IP",
-    "dlg.directConfirmBody": "Enabling direct launch allows this profile to bypass proxy isolation and expose your real host IP and local network. Confirm this only for documentation lookup or local debugging?",
-    "dlg.directConfirmAccept": "Enable Direct Launch",
+    "dlg.proxyNone": "No Proxy (App Network)",
+    "dlg.proxyNoneNotice": "This profile has no dedicated per-window proxy and will route through the app's own Network Settings (System Proxy / Custom Proxy / Built-in Node / Direct) without per-window IP isolation.",
+    "dlg.proxyNoneOffNotice": "Launching without a dedicated proxy is disabled by default to avoid sharing the app/host exit IP across profiles. Enable below and confirm if using the app network is intended.",
+    "dlg.directConfirmTitle": "Security Warning: Using App Network Without Window Proxy Isolation",
+    "dlg.directConfirmBody": "Enabling this lets the profile use the app's own Network Settings (if set to Direct, websites see your real host IP; if set to System/Custom/Built-in proxy, traffic shares that client exit with the app and other non-isolated windows). Confirm only for docs, testing, or intentional shared exit?",
+    "dlg.directConfirmAccept": "Enable App Network",
     "dlg.directConfirmCancel": "Keep Disabled (Recommended)",
-    "dlg.checkDirectBtn": "Check Direct Exit",
+    "dlg.clientNetCurrent": "Active App Network",
+    "dlg.checkDirectBtn": "Check App Network",
     "dlg.checkSavedBtn": "Check Proxy",
     "dlg.checkGatewayBtn": "Probe Gateway Route",
     "dlg.checkingProxy": "Checking...",
@@ -788,13 +792,15 @@ const PRO_DICT = {
 
     "tbl.index": "#",
     "tbl.checkProxy": "Check Proxy",
-    "tbl.directBadge": "Direct",
+    "tbl.directBadge": "App Network",
     "tbl.noProxyBadge": "No Proxy",
     "nc.kindProxy": "External proxy",
     "nc.kindGateway": "Gateway node",
     "nc.kindChain": "Chained gateway",
-    "nc.kindDirect": "Window network (direct)",
+    "nc.kindDirect": "Window network (app network)",
     "nc.kindNone": "No proxy configured",
+    "nc.appNetMode": "App network mode",
+    "nc.checkAppNet": "Check App Network",
     "nc.stOk": "Connected",
     "nc.stFail": "Proxy failed",
     "nc.stPending": "Checking…",
@@ -822,7 +828,7 @@ const PRO_DICT = {
     "nc.editWindow": "General",
     "nc.editDevice": "Fingerprint",
     "nc.failClosed": "Fail-Closed · Never falls back to direct/app proxy",
-    "nc.directWarn": "Direct connection explicitly enabled",
+    "nc.directWarn": "User allowed App Network (not isolated)",
     "nc.noProxyGuard": "Fail-Closed · Launch blocked without proxy",
     "nc.platform": "Platform",
     "nc.startUrls": "Start URLs",
@@ -841,6 +847,19 @@ const PRO_DICT = {
 } as const;
 
 export type ProKey = keyof typeof PRO_DICT.zh;
+
+export function clientNetModeKey(mode?: string | null): ProKey {
+  switch (mode) {
+    case "direct":
+      return "net.modeDirect";
+    case "custom":
+      return "net.modeCustom";
+    case "builtin":
+      return "net.modeBuiltin";
+    default:
+      return "net.modeSystem";
+  }
+}
 
 export function useProI18n() {
   const { resolved } = useI18n();

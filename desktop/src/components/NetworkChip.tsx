@@ -5,14 +5,16 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   api,
+  type ClientNetworkSettings,
   type Credential,
+  type LocalNetworkCheckResult,
   type Profile,
   type ProfileGatewayBinding,
   type SubscriptionNodeRow,
 } from "../api";
 import { flag } from "../flag";
 import { useI18n } from "../i18n";
-import { useProI18n } from "../i18nPro";
+import { clientNetModeKey, useProI18n } from "../i18nPro";
 import { platformOf } from "../platform";
 import type { ProxyAction, ProxyExit } from "../proxyAction";
 import { Icon, type IconName } from "./Icon";
@@ -31,6 +33,8 @@ export interface NetworkChipProps {
   rotation?: ProxyAction;
   gwCheck?: ProxyAction;
   directCheck?: ProxyAction;
+  clientNet?: ClientNetworkSettings | null;
+  clientNetCheck?: LocalNetworkCheckResult | null;
   exit: ProxyExit | null;
   shared: number;
   canReveal: boolean;
@@ -57,12 +61,14 @@ function deriveStatus(
     rotation?: ProxyAction;
     gwCheck?: ProxyAction;
     directCheck?: ProxyAction;
+    clientNet?: ClientNetworkSettings | null;
+    clientNetCheck?: LocalNetworkCheckResult | null;
     exit: ProxyExit | null;
     gw?: ProfileGatewayBinding;
     primaryNode?: SubscriptionNodeRow;
   },
 ): NetStatus {
-  const { check, rotation, gwCheck, directCheck, exit, gw, primaryNode } = opts;
+  const { check, rotation, gwCheck, directCheck, clientNet, clientNetCheck, exit, gw, primaryNode } = opts;
   if (kind === "proxy") {
     if (check?.status === "pending" || rotation?.status === "pending") return "pending";
     if (check?.status === "error" || rotation?.status === "error") return "fail";
@@ -81,7 +87,13 @@ function deriveStatus(
   if (directCheck?.status === "pending") return "pending";
   if (directCheck?.status === "error") return "fail";
   if (directCheck?.status === "ok") return "ok";
-  return kind === "direct" ? "ok" : "unchecked";
+  if (kind === "direct") {
+    if (clientNetCheck && !clientNetCheck.ok && clientNet?.network_mode !== "direct") {
+      return "fail";
+    }
+    return "ok";
+  }
+  return "unchecked";
 }
 
 function deriveOs(personaId: string): {
@@ -125,6 +137,8 @@ export function NetworkChip(props: NetworkChipProps) {
     rotation,
     gwCheck,
     directCheck,
+    clientNet,
+    clientNetCheck,
     exit,
     shared,
     canReveal,
@@ -142,34 +156,43 @@ export function NetworkChip(props: NetworkChipProps) {
   const { pt } = useProI18n();
 
   const kind = deriveKind(p, gw);
-  const status = deriveStatus(kind, { check, rotation, gwCheck, directCheck, exit, gw, primaryNode });
+  const status = deriveStatus(kind, { check, rotation, gwCheck, directCheck, clientNet, clientNetCheck, exit, gw, primaryNode });
   const os = deriveOs(p.persona_id);
   const kernelLabel = kernelLabelFor(p);
   const platform = platformOf(p.start_urls);
   const startUrls = (p.start_urls ?? []).map((u) => u.trim()).filter(Boolean);
+
+  const clientExit = kind === "direct" && clientNetCheck?.ok ? clientNetCheck : null;
+  const appNetModeText = (() => {
+    const base = pt(clientNetModeKey(clientNet?.network_mode));
+    if (clientNet?.network_mode === "custom" && clientNet.custom_proxy_host && clientNet.custom_proxy_port) {
+      return `${base} (${clientNet.custom_proxy_kind}://${clientNet.custom_proxy_host}:${clientNet.custom_proxy_port})`;
+    }
+    return base;
+  })();
 
   const country =
     kind === "proxy"
       ? exit?.country ?? null
       : kind === "gateway" || kind === "chain"
         ? gwCheck?.exit?.country ?? gw?.expected_country ?? landingNode?.country_code ?? primaryNode?.country_code ?? null
-        : directCheck?.exit?.country ?? null;
+        : directCheck?.exit?.country ?? (clientExit ? (clientExit.country_code || clientExit.country) : null);
   const city =
     kind === "direct" || kind === "none"
-      ? directCheck?.exit?.city ?? null
+      ? directCheck?.exit?.city ?? clientExit?.city ?? null
       : null;
   const ip =
     kind === "proxy"
       ? exit?.ip ?? null
       : kind === "gateway" || kind === "chain"
         ? gwCheck?.exit?.ip ?? gw?.expected_ip ?? landingNode?.exit_ip ?? primaryNode?.exit_ip ?? null
-        : directCheck?.exit?.ip ?? null;
+        : directCheck?.exit?.ip ?? clientExit?.ip ?? null;
   const latency =
     kind === "proxy"
       ? check?.ms ?? null
       : kind === "gateway" || kind === "chain"
         ? gwCheck?.ms ?? primaryNode?.latency_ms ?? null
-        : directCheck?.ms ?? null;
+        : directCheck?.ms ?? clientExit?.latency_ms ?? null;
 
   const flagGlyph = country ? flag(country) : "";
 
@@ -627,6 +650,8 @@ export function NetworkChip(props: NetworkChipProps) {
 
                   {(kind === "direct" || kind === "none") && (
                     <>
+                      <dt>{pt("nc.appNetMode")}</dt>
+                      <dd>{appNetModeText}</dd>
                       {ip && (
                         <>
                           <dt>{pt("nc.exitIp")}</dt>
@@ -692,6 +717,11 @@ export function NetworkChip(props: NetworkChipProps) {
                     {directCheck.error ?? t("px.checkBad")}
                   </div>
                 )}
+                {kind === "direct" && !directCheck && clientNetCheck && !clientNetCheck.ok && clientNet?.network_mode !== "direct" && clientNetCheck.error && (
+                  <div className="warn small netCardNote netCardErr">
+                    {clientNetCheck.error}
+                  </div>
+                )}
 
                 {(onCheck || onRotate || onEdit || onDetail) && (
                   <div className="netCardActions">
@@ -708,7 +738,7 @@ export function NetworkChip(props: NetworkChipProps) {
                         {isChecking
                           ? t("px.checking")
                           : kind === "direct" || kind === "none"
-                            ? pt("net.checkLocal")
+                            ? pt("nc.checkAppNet")
                             : pt("tbl.checkProxy")}
                       </button>
                     )}

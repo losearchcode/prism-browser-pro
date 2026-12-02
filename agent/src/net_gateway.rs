@@ -379,7 +379,7 @@ struct GatewayState {
 
 pub struct NetGatewayManager {
     state: Arc<Mutex<GatewayState>>,
-    client_proxy: Mutex<Option<(String, serde_json::Value, reqwest::Url)>>,
+    client_proxy: Mutex<Option<(String, serde_json::Value, GatewayBindResponse)>>,
 }
 
 impl NetGatewayManager {
@@ -622,27 +622,36 @@ impl NetGatewayManager {
             .await
     }
 
-    pub async fn client_proxy_url(&self, outbound: serde_json::Value) -> Result<reqwest::Url> {
+    pub async fn client_proxy_binding(&self, outbound: serde_json::Value) -> Result<GatewayBindResponse> {
         let mut cached = self.client_proxy.lock().await;
         let client = self.ensure_client().await?;
-        if let Some((token, current, url)) = cached.as_ref() {
+        if let Some((token, current, bound)) = cached.as_ref() {
             if token == &client.token && current == &outbound {
-                return Ok(url.clone());
+                return Ok(bound.clone());
             }
         }
         *cached = None;
         let bound: GatewayBindResponse = client
             .post_json("/v1/client-proxy", &serde_json::json!({ "outbound": outbound }))
             .await?;
-        if bound.listen_host != "127.0.0.1" || bound.listen_port == 0
-            || bound.username.is_empty() || bound.password.is_empty()
+        if bound.listen_host != "127.0.0.1"
+            || bound.listen_port == 0
+            || bound.username.is_empty()
+            || bound.password.is_empty()
         {
             bail!("内置代理返回了无效的本地端点");
         }
+        *cached = Some((client.token, outbound, bound.clone()));
+        Ok(bound)
+    }
+
+    pub async fn client_proxy_url(&self, outbound: serde_json::Value) -> Result<reqwest::Url> {
+        let bound = self.client_proxy_binding(outbound).await?;
         let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{}", bound.listen_port))?;
-        url.set_username(&bound.username).map_err(|_| anyhow::anyhow!("无效的内置代理用户名"))?;
-        url.set_password(Some(&bound.password)).map_err(|_| anyhow::anyhow!("无效的内置代理密码"))?;
-        *cached = Some((client.token, outbound, url.clone()));
+        url.set_username(&bound.username)
+            .map_err(|_| anyhow::anyhow!("无效的内置代理用户名"))?;
+        url.set_password(Some(&bound.password))
+            .map_err(|_| anyhow::anyhow!("无效的内置代理密码"))?;
         Ok(url)
     }
 

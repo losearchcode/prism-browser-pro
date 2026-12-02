@@ -1307,7 +1307,30 @@ impl Agent {
                                 skipped.push(json!({ "id": id, "reason": "proxy_missing" }));
                                 continue;
                             }
-                            route
+                            if route.is_none() {
+                                match crate::client_net::resolve_window_upstream(
+                                    &crate::client_net::current(),
+                                    &self.store,
+                                    &self.net_gateway,
+                                )
+                                .await
+                                {
+                                    Ok(resolved) => {
+                                        if !matches!(resolved.upstream, crate::relay::Upstream::Direct) {
+                                            gateway_upstream = Some(resolved.upstream);
+                                            Some(resolved.fingerprint)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(e) => {
+                                        skipped.push(json!({ "id": id, "reason": format!("fetch:{e:#}") }));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                route
+                            }
                         }
                     };
                     if !fetched.contains_key(&route) {
@@ -3951,6 +3974,7 @@ impl Agent {
         };
 
         let mut via_gateway = false;
+        let mut using_client_proxy = false;
         let mut gw_exit: Option<crate::net_gateway::GatewayExitProfile> = None;
         let proxy_fingerprint: Option<String>;
 
@@ -3995,13 +4019,32 @@ impl Agent {
                         .for_os(crate::syn_shape::Os::from_persona(&persona.os.name))
                 }
                 None => {
-                    proxy_fingerprint = Some("direct".to_string());
-                    tracing::warn!(
-                        profile = %profile.name,
-                        "opening with no proxy: this profile is allowed to, and every site it \
-                         visits sees this machine's own address"
-                    );
-                    crate::relay::Upstream::Direct
+                    let resolved = crate::client_net::resolve_window_upstream(
+                        &crate::client_net::current(),
+                        &self.store,
+                        &self.net_gateway,
+                    )
+                    .await?;
+                    using_client_proxy = !matches!(resolved.upstream, crate::relay::Upstream::Direct);
+                    proxy_fingerprint = Some(resolved.fingerprint.clone());
+                    if using_client_proxy {
+                        tracing::info!(
+                            profile = %profile.name,
+                            mode = %resolved.mode,
+                            proxy = ?resolved.proxy_display,
+                            "opening without profile proxy: routing through software client network"
+                        );
+                    } else {
+                        tracing::warn!(
+                            profile = %profile.name,
+                            mode = %resolved.mode,
+                            "opening without profile proxy and software network resolves to direct: \
+                             every site this window visits sees this machine's own address"
+                        );
+                    }
+                    resolved
+                        .upstream
+                        .for_os(crate::syn_shape::Os::from_persona(&persona.os.name))
                 }
             }
         };
@@ -4024,8 +4067,9 @@ impl Agent {
             std::sync::Arc::new(all)
         };
         // Kept for the exit lookup below, which has to leave the same way —
-        // through WireGuard, the very same tunnel (`wg_stack::Shared`).
-        let has_effective_proxy = via_gateway || proxy.is_some();
+        // through WireGuard, the very same tunnel (`wg_stack::Shared`), or
+        // the software's own proxy when `allow_no_proxy` follows it.
+        let has_effective_proxy = via_gateway || proxy.is_some() || using_client_proxy;
         let exit_upstream = has_effective_proxy.then(|| upstream.clone());
 
         // A profile that pins neither its timezone nor its languages follows its
@@ -4108,6 +4152,11 @@ impl Agent {
                 }
                 Err(e) => {
                     if has_effective_proxy && !via_gateway && !force {
+                        if using_client_proxy {
+                            anyhow::bail!(
+                                "软件网络代理出口检测失败，已按 Fail-Closed 策略拒绝启动（不会回退本机直连，也防止以错误的 UTC/语言污染环境）：{e:#}"
+                            );
+                        }
                         anyhow::bail!(
                             "代理出口检测失败，已按 Fail-Closed 策略拒绝启动（不会回退本机直连/软件代理，也防止以错误的 UTC/语言污染环境）：{e:#}"
                         );
@@ -6041,6 +6090,166 @@ mod double_launch_tests {
         );
 
         unsafe { std::env::remove_var("FURY_CORE") };
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn allow_no_proxy_follows_software_custom_proxy_fail_closed() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "fury-allow-no-proxy-sw-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::remove_dir_all(&home).ok();
+        let exe = std::env::current_exe().unwrap();
+        let prev_home = std::env::var_os("FURY_HOME");
+        let prev_core = std::env::var_os("FURY_CORE");
+        unsafe {
+            std::env::set_var("FURY_HOME", &home);
+            std::env::set_var("FURY_CORE", &exe);
+        }
+
+        let agent = super::Agent::new().await.expect("agent in scratch home");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        crate::client_net::save(&crate::client_net::ClientNetworkSettings {
+            network_mode: "custom".into(),
+            custom_proxy_kind: "socks5".into(),
+            custom_proxy_host: "127.0.0.1".into(),
+            custom_proxy_port: dead_port,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let persona = crate::personas::all().into_iter().next().expect("persona").id;
+        let profile: super::Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-sw-custom-dead",
+            "project_id": null,
+            "name": "sw-custom-dead",
+            "notes": "",
+            "tags": [],
+            "persona_id": persona,
+            "fp_seed": 1,
+            "proxy_id": null,
+            "proxy": null,
+            "allow_no_proxy": true,
+            "timezone": null,
+            "languages": null,
+            "start_urls": [],
+            "last_opened_at": null
+        }))
+        .unwrap();
+        let pid = agent.store.upsert_profile(&profile).await.unwrap();
+
+        let err = agent
+            .launch(
+                &pid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+            )
+            .await
+            .expect_err("dead software custom proxy must refuse launch fail-closed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("软件网络代理出口检测失败") || msg.contains("Fail-Closed"), "{msg}");
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("FURY_HOME", v),
+                None => std::env::remove_var("FURY_HOME"),
+            }
+            match prev_core {
+                Some(v) => std::env::set_var("FURY_CORE", v),
+                None => std::env::remove_var("FURY_CORE"),
+            }
+        }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn allow_no_proxy_rejects_unconfigured_software_custom_proxy() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "fury-allow-no-proxy-bad-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::remove_dir_all(&home).ok();
+        let exe = std::env::current_exe().unwrap();
+        let prev_home = std::env::var_os("FURY_HOME");
+        let prev_core = std::env::var_os("FURY_CORE");
+        unsafe {
+            std::env::set_var("FURY_HOME", &home);
+            std::env::set_var("FURY_CORE", &exe);
+        }
+
+        let agent = super::Agent::new().await.expect("agent in scratch home");
+        let net_path = crate::paths::client_network_file();
+        if let Some(parent) = net_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let incomplete = crate::client_net::ClientNetworkSettings {
+            network_mode: "custom".into(),
+            custom_proxy_kind: "http".into(),
+            custom_proxy_host: String::new(),
+            custom_proxy_port: 0,
+            ..Default::default()
+        };
+        std::fs::write(&net_path, serde_json::to_string(&incomplete).unwrap()).unwrap();
+
+        let persona = crate::personas::all().into_iter().next().expect("persona").id;
+        let profile: super::Profile = serde_json::from_value(serde_json::json!({
+            "id": "p-sw-custom-empty",
+            "project_id": null,
+            "name": "sw-custom-empty",
+            "notes": "",
+            "tags": [],
+            "persona_id": persona,
+            "fp_seed": 1,
+            "proxy_id": null,
+            "proxy": null,
+            "allow_no_proxy": true,
+            "timezone": null,
+            "languages": null,
+            "start_urls": [],
+            "last_opened_at": null
+        }))
+        .unwrap();
+        let pid = agent.store.upsert_profile(&profile).await.unwrap();
+
+        let err = agent
+            .launch(
+                &pid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+            )
+            .await
+            .expect_err("incomplete software custom proxy must refuse launch");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("自定义代理") || msg.contains("尚未配置"), "{msg}");
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("FURY_HOME", v),
+                None => std::env::remove_var("FURY_HOME"),
+            }
+            match prev_core {
+                Some(v) => std::env::set_var("FURY_CORE", v),
+                None => std::env::remove_var("FURY_CORE"),
+            }
+        }
         std::fs::remove_dir_all(&home).ok();
     }
 }

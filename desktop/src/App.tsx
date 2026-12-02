@@ -7,6 +7,7 @@ import { useProI18n } from "./i18nPro";
 import {
   api,
   ApiError,
+  probeEffectiveClientNetwork,
   type ClientNetworkSettings,
   type GatewayStatus,
   type LaunchIntegrityCheckResult,
@@ -865,8 +866,10 @@ export function App() {
       new Map(prev).set(p.id, { action: "check", status: "pending", exit: prev.get(p.id)?.exit }),
     );
     try {
-      const r = await api.clientNetworkCheckLocal();
-      if (clientNet?.network_mode === "direct") {
+      const net = clientNet ?? (await api.clientNetworkGet());
+      if (!clientNet) setClientNet(net);
+      const r = await probeEffectiveClientNetwork(net);
+      if (r.ok || r.mode === net.network_mode) {
         setLocalNetCheck(r);
       }
       setDirectProbeActions((prev) =>
@@ -2182,6 +2185,8 @@ export function App() {
               subNodes={new Map(subNodes.map((n) => [n.id, n]))}
               gatewayProbeActions={gatewayProbeActions}
               directProbeActions={directProbeActions}
+              clientNet={clientNet}
+              clientNetCheck={localNetCheck}
               onCheckGatewayProfile={checkGatewayProfile}
               onCheckDirectProfile={checkDirectProfile}
               onToggleGuardLock={async (p, currentlyLocked) => {
@@ -2314,6 +2319,7 @@ export function App() {
             teamProjects={projects.filter((p) => p.origin === "team")}
             localProjects={projects.filter((p) => p.origin === "local")}
             autoCheckProxyIp={clientNet?.auto_check_proxy_ip ?? true}
+            clientNet={clientNet}
             editing={editing}
             origin={newOrigin}
             canChoose={canChooseOrigin}

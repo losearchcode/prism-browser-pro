@@ -1910,3 +1910,32 @@ export interface GatewayProbeBindingResult {
   asn: string | null;
   ip_type: string | null;
 }
+
+/** Probe whichever outbound the software's own ClientNetworkSettings resolves to
+ *  for non-isolated ("app network") windows, matching `resolve_window_upstream`
+ *  on the agent side. */
+export async function probeEffectiveClientNetwork(
+  net: ClientNetworkSettings,
+): Promise<LocalNetworkCheckResult> {
+  if (net.network_mode === "direct") {
+    return api.clientNetworkCheckLocal(net);
+  }
+  const r = await api.clientNetworkCheckProxy(net);
+  if (net.network_mode === "system" && !r.ok && r.system_proxy && !r.system_proxy.enabled) {
+    return api.clientNetworkCheckLocal(net);
+  }
+  return {
+    ok: r.ok,
+    mode: r.mode,
+    proxy_used: r.proxy_used,
+    channel: r.channel,
+    ip: r.ip,
+    country: r.country,
+    country_code: r.country_code,
+    city: r.city,
+    timezone: r.timezone,
+    org: r.org,
+    latency_ms: r.latency_ms,
+    error: r.error,
+  };
+}

@@ -1007,3 +1007,34 @@
   ```powershell
   git reset --hard HEAD~1
   ```
+
+---
+
+## Entry #39 — 2026-12-02 11:14 (+08:00) | 「不使用代理」窗口跟随软件自身网络环境改造与 `v0.7.5.6` 发布
+
+- **操作内容**：
+  1. **客户端内置网关绑定复用与软件网络解析**（`agent/src/net_gateway.rs`、`agent/src/client_net.rs`）：
+     - 为 `NetGatewayManager` 新增 `client_proxy_binding` 缓存与返回 `GatewayBindResponse`，供无独立代理窗口复用共享客户端内置代理；
+     - 在 `client_net.rs` 新增 `ClientWindowUpstream`、`parse_client_proxy_url`、`resolve_window_upstream_with` 与 `resolve_window_upstream`，使未配独立代理且启用 `allow_no_proxy` 的窗口按「设置 → 网络设置」联网（`direct` → 直连；`system` → 已启用系统代理或直连；`custom` → 按协议与账密构建上游，未配主机/端口 Fail-Closed；`builtin` → 绑定 `mz-net-gateway` 内置节点，节点缺失/失效 Fail-Closed）。
+  2. **浏览器启动与扩展安装接线**（`agent/src/ipc.rs`）：
+     - 在 `Agent::launch` 与 `ext_install` 中当无独立代理/网关且 `allow_no_proxy == true` 时接入 `resolve_window_upstream`；软件网络为代理模式时将 `has_effective_proxy` 置为 `true` 以统一驱动出口 IP/时区/语言探测与 `protect_proxy_route`，同时保持关闭窗口不解绑客户端共享节点与原有 Fail-Closed 护栏。
+  3. **前端文案、出口探测与状态卡片联动**（`desktop/src/api.ts`、`desktop/src/App.tsx`、`desktop/src/components/ProfileDialog.tsx`、`desktop/src/components/ProfileTable.tsx`、`desktop/src/components/NetworkChip.tsx`、`desktop/src/i18nPro.ts`、`desktop/src/i18n.ts`）：
+     - 在 `api.ts` 抽取共享探测函数 `probeEffectiveClientNetwork`，使列表与编辑弹窗的「检测软件网络出口」逻辑与后端一致；
+     - 将无代理模式与风险确认弹窗、Badge 与悬浮窗文案更新为「不使用代理（软件网络） / 跟随软件网络」，补充软件网络模式标签并联动展示软件出口状态。
+  4. **构建并发布 `v0.7.5.6` Windows 便携版**（`scripts/build-portable-release.ps1`、`prism` `main` + `v0.7.5.6`）：
+     - 通过 `scripts/build-portable-release.ps1 -Version "0.7.5.6" -RebuildGateway` 重编：
+       - `target/release/fury-desktop.exe`（`21,983,232` 字节，SHA-256：`f680fa10e04396c41939a0cd3a27a921aeee7d26caa51cee1bc7de2e5661d101`，内置 `0.7.5.6`）
+       - `target/release/fury-agent.exe` 与 `desktop/src-tauri/binaries/fury-agent-x86_64-pc-windows-msvc.exe`（均 `23,705,600` 字节，SHA-256：`ace03275cd2afce97ee13b5af850dc3532bcdbe076e1fe776caf51f311844ec7`，运行时输出 `fury-agent 0.7.5.6`）
+       - `target/release/mz-net-gateway.exe`、`desktop/src-tauri/binaries/mz-net-gateway.exe` 与 `services/net-gateway/bin/mz-net-gateway.exe`（均 `39,627,264` 字节，SHA-256：`b6d4b5ab24357c37f19653216038a80e143edb6d00126ab577a2da8307a716fc`）
+       - `dist-release/prism-browser-pro-0.7.5.6-windows-x64-portable.zip`（`32,048,645` 字节，SHA-256：`d694a4ac93988f25fd7664e83319535da41b4b56c921e27c6f099adaa46f2119`）与 `dist-release/latest-portable.json`（`"version": "0.7.5.6"`）。
+     - 基于本地 `main^{tree}` 生成脱敏提交 `prism-publish` 与附注标签 `v0.7.5.6` 推送至 `prism`。
+- **验证结果**：
+  - 隔离单元测试：`fury-agent` `client_net`（`8 passed; 0 failed`）与 `ipc`（`21 passed; 0 failed`）全部通过，`fury-desktop` `48 passed; 0 failed`；前端构建 `119 modules transformed`（Release `4.24s`），`fury-desktop.exe` 优化编译通过，退出码 `0`。
+  - 全仓库隐私扫描（本机用户路径、盘符路径、个人邮箱及测试订阅关键字）：零命中。
+- **Git Commit / Tag**：
+  - 本地提交：`checkpoint/38-allow-no-proxy-follows-client-network`（`460ee59`）→ `checkpoint/39-release-v0.7.5.6`（本地 `main`）
+  - 公开仓库发布 Tag：`v0.7.5.6`（remote `prism`）
+- **回退命令**：
+  ```powershell
+  git reset --hard HEAD~1
+  ```

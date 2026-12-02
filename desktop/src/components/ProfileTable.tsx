@@ -9,6 +9,8 @@ import { NetworkChip } from "./NetworkChip";
 import type { ProfileTab } from "./ProfileDialog";
 import { RowMenu, type RowMenuItem } from "./RowMenu";
 import type {
+  ClientNetworkSettings,
+  LocalNetworkCheckResult,
   Me,
   Profile,
   ProfileGatewayBinding,
@@ -99,6 +101,8 @@ export function ProfileTable({
   subNodes,
   gatewayProbeActions,
   directProbeActions,
+  clientNet,
+  clientNetCheck,
   onCheckGatewayProfile,
   onCheckDirectProfile,
   onToggleGuardLock,
@@ -152,6 +156,8 @@ export function ProfileTable({
   subNodes?: Map<string, SubscriptionNodeRow>;
   gatewayProbeActions?: Map<string, ProxyAction>;
   directProbeActions?: Map<string, ProxyAction>;
+  clientNet?: ClientNetworkSettings | null;
+  clientNetCheck?: LocalNetworkCheckResult | null;
   onCheckGatewayProfile?: (p: Profile, gw: ProfileGatewayBinding) => void;
   onCheckDirectProfile?: (p: Profile) => void;
   onToggleGuardLock?: (p: Profile, locked: boolean) => void;
@@ -304,7 +310,7 @@ export function ProfileTable({
           const checkLabel = (check?.status === "pending" || gwCheck?.status === "pending" || directCheck?.status === "pending")
             ? t("px.checking")
             : !p.proxy && !gw
-              ? pt("net.checkLocal")
+              ? pt("nc.checkAppNet")
               : pt("tbl.checkProxy");
           const checkTitle = check?.status === "ok"
             ? t("px.checkOk", { ms: check.ms ?? 0 })
@@ -442,6 +448,8 @@ export function ProfileTable({
                   rotation={rotation}
                   gwCheck={gwCheck}
                   directCheck={directCheck}
+                  clientNet={clientNet}
+                  clientNetCheck={clientNetCheck}
                   exit={exit}
                   shared={shared}
                   canReveal={canReveal}

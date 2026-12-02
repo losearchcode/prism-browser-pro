@@ -3,13 +3,15 @@
 
 import { useEffect, useMemo, useState, useRef } from "react";
 import { useI18n } from "../i18n";
-import { useProI18n } from "../i18nPro";
+import { clientNetModeKey, useProI18n } from "../i18nPro";
 import { spreadPastedProxy } from "../proxyLine";
 import { proxyUrl, wgEndpoint } from "../proxyUrl";
 import { WireGuardConf } from "./WireGuardConf";
 import { SUGGESTED } from "../status";
 import {
   api,
+  probeEffectiveClientNetwork,
+  type ClientNetworkSettings,
   type DomainList,
   type KernelInfo,
   type LocalProxy,
@@ -170,6 +172,7 @@ export function ProfileDialog({
   teamProjects,
   localProjects,
   autoCheckProxyIp = true,
+  clientNet,
   editing,
   origin,
   canChoose,
@@ -185,6 +188,7 @@ export function ProfileDialog({
   teamProjects: Project[];
   localProjects?: Project[];
   autoCheckProxyIp?: boolean;
+  clientNet?: ClientNetworkSettings | null;
   editing: Profile | null;
   /** Where a NEW profile is made: the open project's world, or the shell's
    *  when no project is open. A team profile has to have a proxy, so the
@@ -251,6 +255,7 @@ export function ProfileDialog({
   const [kernels, setKernels] = useState<KernelInfo[]>(() => api.cachedKernels() ?? []);
   const [kernelId, setKernelId] = useState(editing?.kernel_id ?? "");
   const [subNodes, setSubNodes] = useState<SubscriptionNodeRow[]>([]);
+  const [activeClientNet, setActiveClientNet] = useState<ClientNetworkSettings | null>(clientNet ?? null);
   const [gwMode, setGwMode] = useState<"direct_node" | "chain">("direct_node");
   const [gwPrimaryId, setGwPrimaryId] = useState("");
   const [gwLandingKind, setGwLandingKind] = useState<"sub_node" | "saved_proxy">("sub_node");
@@ -373,6 +378,9 @@ export function ProfileDialog({
     void api.blocklists().then(setLists).catch(() => setLists([]));
     void api.kernelsList().then(setKernels).catch(() => setKernels([]));
     void api.subscriptionNodes(null).then(setSubNodes).catch(() => setSubNodes([]));
+    if (!clientNet) {
+      void api.clientNetworkGet().then(setActiveClientNet).catch(() => {});
+    }
     if (editing && editing.origin === "local") {
       void api.profileGatewayBindingGet(editing.id).then((b) => {
         if (!b || b.mode === "legacy") return;
@@ -478,7 +486,9 @@ export function ProfileDialog({
     setPxChecking(true);
     setPxCheck(null);
     try {
-      const r = await api.clientNetworkCheckLocal();
+      const net = activeClientNet ?? (await api.clientNetworkGet());
+      if (!activeClientNet) setActiveClientNet(net);
+      const r = await probeEffectiveClientNetwork(net);
       setPxCheck({
         ok: r.ok,
         error: r.error ?? undefined,
@@ -1008,7 +1018,7 @@ export function ProfileDialog({
                   <div className="field">
                     <label>{pt("dlg.proxyNone")}</label>
                     <div>
-                      <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                      <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
                         <button
                           type="button"
                           disabled={busy || pxChecking}
@@ -1016,6 +1026,23 @@ export function ProfileDialog({
                         >
                           {pxChecking ? pt("dlg.checkingProxy") : pt("dlg.checkDirectBtn")}
                         </button>
+                        <span className="proBadge">
+                          {pt("dlg.clientNetCurrent")}：{(() => {
+                            const base = pt(clientNetModeKey(activeClientNet?.network_mode));
+                            if (
+                              activeClientNet?.network_mode === "custom" &&
+                              activeClientNet.custom_proxy_host &&
+                              activeClientNet.custom_proxy_port
+                            ) {
+                              return `${base} (${activeClientNet.custom_proxy_kind}://${activeClientNet.custom_proxy_host}:${activeClientNet.custom_proxy_port})`;
+                            }
+                            if (activeClientNet?.network_mode === "builtin" && activeClientNet.builtin_node_id) {
+                              const node = subNodes.find((n) => n.id === activeClientNet.builtin_node_id);
+                              return `${base} (${node?.name ?? activeClientNet.builtin_node_id})`;
+                            }
+                            return base;
+                          })()}
+                        </span>
                       </div>
                       <p className="hint" style={{ marginTop: 0 }}>
                         {allowNoProxy ? pt("dlg.proxyNoneNotice") : pt("dlg.proxyNoneOffNotice")}

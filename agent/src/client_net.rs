@@ -619,6 +619,175 @@ pub fn effective_proxy_url(s: &ClientNetworkSettings) -> Option<String> {
     }
 }
 
+pub struct ClientWindowUpstream {
+    pub upstream: crate::relay::Upstream,
+    pub mode: String,
+    pub fingerprint: String,
+    pub proxy_display: Option<String>,
+}
+
+/// Parses a software-level proxy URL (system or custom) into a relay `Upstream`.
+pub fn parse_client_proxy_url(proxy_url: &str) -> Result<crate::relay::Upstream> {
+    let trimmed = proxy_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("软件代理地址为空");
+    }
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
+            .context("软件代理地址缺少主机名")?;
+        let port = parsed
+            .port_or_known_default()
+            .context("软件代理地址缺少端口")?;
+        let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+            Some(crate::relay::Credentials {
+                username: parsed.username().to_string(),
+                password: parsed.password().unwrap_or_default().to_string(),
+            })
+        } else {
+            None
+        };
+        return match scheme.as_str() {
+            "http" => Ok(crate::relay::Upstream::Http {
+                host,
+                port,
+                auth,
+                tls: false,
+            }),
+            "https" => Ok(crate::relay::Upstream::Http {
+                host,
+                port,
+                auth,
+                tls: true,
+            }),
+            "socks5" | "socks5h" | "socks" => Ok(crate::relay::Upstream::Socks5 {
+                host,
+                port,
+                auth,
+            }),
+            other => bail!("不支持的软件代理协议: {other}"),
+        };
+    }
+    crate::parse_upstream(trimmed)
+}
+
+/// Resolves the window upstream when a profile opts into using the software's own
+/// network environment (`allow_no_proxy = true` and no per-profile proxy/gateway).
+pub async fn resolve_window_upstream_with(
+    settings: &ClientNetworkSettings,
+    store: &crate::store::Store,
+    net_gateway: &crate::net_gateway::NetGatewayManager,
+    system_proxy: SystemProxyInfo,
+) -> Result<ClientWindowUpstream> {
+    let mut cfg = settings.clone();
+    normalize_in_place(&mut cfg);
+
+    match cfg.network_mode.as_str() {
+        "direct" => Ok(ClientWindowUpstream {
+            upstream: crate::relay::Upstream::Direct,
+            mode: "direct".to_string(),
+            fingerprint: "client_net:direct".to_string(),
+            proxy_display: None,
+        }),
+        "custom" => {
+            let host = cfg.custom_proxy_host.trim().to_string();
+            let port = cfg.custom_proxy_port;
+            if host.is_empty() || port == 0 {
+                bail!("软件网络已设为「自定义代理」，但尚未配置有效的代理服务器地址与端口，请在「设置 → 网络设置」中完善配置");
+            }
+            let auth = if !cfg.custom_proxy_username.is_empty() || !cfg.custom_proxy_password.is_empty() {
+                Some(crate::relay::Credentials {
+                    username: cfg.custom_proxy_username.clone(),
+                    password: cfg.custom_proxy_password.clone(),
+                })
+            } else {
+                None
+            };
+            let kind = cfg.custom_proxy_kind.as_str();
+            let upstream = match kind {
+                "socks5" => crate::relay::Upstream::Socks5 {
+                    host: host.clone(),
+                    port,
+                    auth,
+                },
+                "https" => crate::relay::Upstream::Http {
+                    host: host.clone(),
+                    port,
+                    auth,
+                    tls: true,
+                },
+                _ => crate::relay::Upstream::Http {
+                    host: host.clone(),
+                    port,
+                    auth,
+                    tls: false,
+                },
+            };
+            let display = format!("{kind}://{host}:{port}");
+            Ok(ClientWindowUpstream {
+                upstream,
+                mode: "custom".to_string(),
+                fingerprint: format!("client_net:custom:{display}"),
+                proxy_display: Some(display),
+            })
+        }
+        "builtin" => {
+            let id = cfg
+                .builtin_node_id
+                .as_deref()
+                .context("软件网络已设为「内置代理节点」，但尚未选择节点，请在「设置 → 网络设置」中选择节点")?;
+            let node = store
+                .subscription_node(id)
+                .await?
+                .filter(|node| !node.is_orphaned)
+                .context("软件内置代理节点已失效或被删除，请在「设置 → 网络设置」中重新选择")?;
+            let outbound: serde_json::Value =
+                serde_json::from_str(&node.outbound_json).context("软件内置代理节点配置无效")?;
+            let bound = net_gateway.client_proxy_binding(outbound).await?;
+            let upstream = bound.window_upstream()?;
+            Ok(ClientWindowUpstream {
+                upstream,
+                mode: "builtin".to_string(),
+                fingerprint: format!("client_net:builtin:{id}"),
+                proxy_display: Some(format!("{} ({})", node.name, node.protocol)),
+            })
+        }
+        _ => {
+            if system_proxy.enabled {
+                if let Some(proxy_url) = system_proxy.proxy_url {
+                    let display = masked_proxy_display(&proxy_url);
+                    let upstream = parse_client_proxy_url(&proxy_url)?;
+                    return Ok(ClientWindowUpstream {
+                        upstream,
+                        mode: "system".to_string(),
+                        fingerprint: format!("client_net:system:{display}"),
+                        proxy_display: Some(display),
+                    });
+                }
+            }
+            Ok(ClientWindowUpstream {
+                upstream: crate::relay::Upstream::Direct,
+                mode: "system".to_string(),
+                fingerprint: "client_net:system:direct".to_string(),
+                proxy_display: None,
+            })
+        }
+    }
+}
+
+/// Resolves the window upstream using the live host/env system proxy detection.
+pub async fn resolve_window_upstream(
+    settings: &ClientNetworkSettings,
+    store: &crate::store::Store,
+    net_gateway: &crate::net_gateway::NetGatewayManager,
+) -> Result<ClientWindowUpstream> {
+    let sys = detect_system_proxy();
+    resolve_window_upstream_with(settings, store, net_gateway, sys).await
+}
+
 pub fn masked_proxy_display(proxy_url: &str) -> String {
     match reqwest::Url::parse(proxy_url) {
         Ok(mut u) => {
@@ -1307,5 +1476,152 @@ mod tests {
         assert_eq!(r_custom.mode, "custom");
         assert_eq!(r_custom.reachable, Some(false));
         assert!(r_custom.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_window_upstream_follows_client_network_modes_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("fury-cnet-win-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("agent.db")).await.unwrap();
+        let gw = crate::net_gateway::NetGatewayManager::new();
+
+        let no_sys = SystemProxyInfo {
+            enabled: false,
+            source: "test".into(),
+            proxy_url: None,
+            raw_server: None,
+            bypass_list: Vec::new(),
+            reachable: None,
+            latency_ms: None,
+            error: None,
+        };
+
+        // 1. direct -> Upstream::Direct
+        let direct_cfg = ClientNetworkSettings {
+            network_mode: "direct".into(),
+            ..Default::default()
+        };
+        let r_direct = resolve_window_upstream_with(&direct_cfg, &store, &gw, no_sys.clone())
+            .await
+            .unwrap();
+        assert_eq!(r_direct.mode, "direct");
+        assert_eq!(r_direct.fingerprint, "client_net:direct");
+        assert!(matches!(r_direct.upstream, crate::relay::Upstream::Direct));
+
+        // 2. system (disabled) -> Upstream::Direct
+        let sys_cfg = ClientNetworkSettings {
+            network_mode: "system".into(),
+            ..Default::default()
+        };
+        let r_sys_off = resolve_window_upstream_with(&sys_cfg, &store, &gw, no_sys.clone())
+            .await
+            .unwrap();
+        assert_eq!(r_sys_off.mode, "system");
+        assert_eq!(r_sys_off.fingerprint, "client_net:system:direct");
+        assert!(matches!(r_sys_off.upstream, crate::relay::Upstream::Direct));
+
+        // 3. system (enabled HTTP & SOCKS5) -> corresponding Upstream
+        let sys_http = SystemProxyInfo {
+            enabled: true,
+            source: "test".into(),
+            proxy_url: Some("http://127.0.0.1:7890".into()),
+            raw_server: Some("127.0.0.1:7890".into()),
+            bypass_list: Vec::new(),
+            reachable: None,
+            latency_ms: None,
+            error: None,
+        };
+        let r_sys_http = resolve_window_upstream_with(&sys_cfg, &store, &gw, sys_http)
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_sys_http.upstream,
+            crate::relay::Upstream::Http { ref host, port: 7890, tls: false, .. } if host == "127.0.0.1"
+        ));
+
+        let sys_socks = SystemProxyInfo {
+            enabled: true,
+            source: "test".into(),
+            proxy_url: Some("socks5h://127.0.0.1:7891".into()),
+            raw_server: Some("socks=127.0.0.1:7891".into()),
+            bypass_list: Vec::new(),
+            reachable: None,
+            latency_ms: None,
+            error: None,
+        };
+        let r_sys_socks = resolve_window_upstream_with(&sys_cfg, &store, &gw, sys_socks)
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_sys_socks.upstream,
+            crate::relay::Upstream::Socks5 { ref host, port: 7891, .. } if host == "127.0.0.1"
+        ));
+
+        // 4. custom -> preserves special characters in auth; incomplete fails closed
+        let custom_socks = ClientNetworkSettings {
+            network_mode: "custom".into(),
+            custom_proxy_kind: "socks5".into(),
+            custom_proxy_host: "127.0.0.1".into(),
+            custom_proxy_port: 10808,
+            custom_proxy_username: "user@one".into(),
+            custom_proxy_password: "p:w%d/1".into(),
+            ..Default::default()
+        };
+        let r_custom_socks = resolve_window_upstream_with(&custom_socks, &store, &gw, no_sys.clone())
+            .await
+            .unwrap();
+        assert_eq!(r_custom_socks.fingerprint, "client_net:custom:socks5://127.0.0.1:10808");
+        match r_custom_socks.upstream {
+            crate::relay::Upstream::Socks5 { host, port, auth } => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 10808);
+                let creds = auth.unwrap();
+                assert_eq!(creds.username, "user@one");
+                assert_eq!(creds.password, "p:w%d/1");
+            }
+            _ => panic!("expected socks5 upstream"),
+        }
+
+        let custom_https = ClientNetworkSettings {
+            network_mode: "custom".into(),
+            custom_proxy_kind: "https".into(),
+            custom_proxy_host: "proxy.example.invalid".into(),
+            custom_proxy_port: 8443,
+            ..Default::default()
+        };
+        let r_custom_https = resolve_window_upstream_with(&custom_https, &store, &gw, no_sys.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            r_custom_https.upstream,
+            crate::relay::Upstream::Http { ref host, port: 8443, tls: true, auth: None } if host == "proxy.example.invalid"
+        ));
+
+        let bad_custom = ClientNetworkSettings {
+            network_mode: "custom".into(),
+            custom_proxy_kind: "http".into(),
+            custom_proxy_host: String::new(),
+            custom_proxy_port: 0,
+            ..Default::default()
+        };
+        assert!(resolve_window_upstream_with(&bad_custom, &store, &gw, no_sys.clone()).await.is_err());
+
+        // 5. builtin -> missing node ID or missing node fails closed
+        let builtin_none = ClientNetworkSettings {
+            network_mode: "builtin".into(),
+            builtin_node_id: None,
+            ..Default::default()
+        };
+        assert!(resolve_window_upstream_with(&builtin_none, &store, &gw, no_sys.clone()).await.is_err());
+
+        let builtin_missing = ClientNetworkSettings {
+            network_mode: "builtin".into(),
+            builtin_node_id: Some("missing-node-id".into()),
+            ..Default::default()
+        };
+        assert!(resolve_window_upstream_with(&builtin_missing, &store, &gw, no_sys).await.is_err());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
